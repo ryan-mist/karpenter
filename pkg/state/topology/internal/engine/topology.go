@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package scheduling
+package engine
 
 import (
 	"context"
@@ -43,8 +43,10 @@ import (
 )
 
 type Topology struct {
-	kubeClient       client.Client
-	preferencePolicy PreferencePolicy
+	kubeClient client.Client
+	// ignorePreferences ignores preferred pod (anti-)affinity terms and ScheduleAnyway topology spread constraints. It
+	// is the scheduler's PreferencePolicyIgnore.
+	ignorePreferences bool
 	// Both the topologyGroups and inverseTopologies are maps of the hash from TopologyGroup.Hash() to the topology group
 	// itself. This is used to allow us to store one topology group that tracks the topology of many pods instead of
 	// having a 1<->1 mapping between topology groups and pods owned/selected by that group.
@@ -71,11 +73,11 @@ func NewTopology(
 	nodePools []*v1.NodePool,
 	instanceTypes map[string][]*cloudprovider.InstanceType,
 	pods []*corev1.Pod,
-	opts ...Options,
+	ignorePreferences bool,
 ) (*Topology, error) {
 	t := &Topology{
 		kubeClient:            kubeClient,
-		preferencePolicy:      option.Resolve(opts...).preferencePolicy,
+		ignorePreferences:     ignorePreferences,
 		cluster:               cluster,
 		stateNodes:            stateNodes,
 		domainGroups:          buildDomainGroups(nodePools, instanceTypes),
@@ -162,8 +164,8 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 		topology.RemoveOwner(p.UID)
 	}
 
-	if (t.preferencePolicy == PreferencePolicyIgnore && pod.HasRequiredPodAntiAffinity(p)) ||
-		(t.preferencePolicy == PreferencePolicyRespect && pod.HasPodAntiAffinity(p)) {
+	if (t.ignorePreferences && pod.HasRequiredPodAntiAffinity(p)) ||
+		(!t.ignorePreferences && pod.HasPodAntiAffinity(p)) {
 		if err := t.updateInverseAntiAffinity(ctx, p, nil); err != nil {
 			return fmt.Errorf("updating inverse anti-affinities, %w", err)
 		}
@@ -457,7 +459,7 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 func (t *Topology) newForTopologies(p *corev1.Pod) []*TopologyGroup {
 	var topologyGroups []*TopologyGroup
 	for _, tsc := range p.Spec.TopologySpreadConstraints {
-		if t.preferencePolicy == PreferencePolicyIgnore && tsc.WhenUnsatisfiable != corev1.DoNotSchedule {
+		if t.ignorePreferences && tsc.WhenUnsatisfiable != corev1.DoNotSchedule {
 			continue
 		}
 		// tsc.LabelSelector points into the pod spec, which may be shared (e.g. across virtual pods) and is re-read on
@@ -503,7 +505,7 @@ func (t *Topology) newForAffinities(ctx context.Context, p *corev1.Pod) ([]*Topo
 	// include both soft and hard affinity terms
 	if p.Spec.Affinity.PodAffinity != nil {
 		affinityTerms[TopologyTypePodAffinity] = append(affinityTerms[TopologyTypePodAffinity], p.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution...)
-		if t.preferencePolicy == PreferencePolicyRespect {
+		if !t.ignorePreferences {
 			for _, term := range p.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
 				affinityTerms[TopologyTypePodAffinity] = append(affinityTerms[TopologyTypePodAffinity], term.PodAffinityTerm)
 			}
@@ -513,7 +515,7 @@ func (t *Topology) newForAffinities(ctx context.Context, p *corev1.Pod) ([]*Topo
 	// include both soft and hard antiaffinity terms
 	if p.Spec.Affinity.PodAntiAffinity != nil {
 		affinityTerms[TopologyTypePodAntiAffinity] = append(affinityTerms[TopologyTypePodAntiAffinity], p.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution...)
-		if t.preferencePolicy == PreferencePolicyRespect {
+		if !t.ignorePreferences {
 			for _, term := range p.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
 				affinityTerms[TopologyTypePodAntiAffinity] = append(affinityTerms[TopologyTypePodAntiAffinity], term.PodAffinityTerm)
 			}

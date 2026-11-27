@@ -52,6 +52,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
 	"sigs.k8s.io/karpenter/pkg/state/prediction"
+	"sigs.k8s.io/karpenter/pkg/state/topology"
 
 	"sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
@@ -141,13 +142,34 @@ var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
 }
 
+// NewTopology opens the topology simulation that a Scheduler built with the same pods, state nodes and options schedules through.
+func NewTopology(
+	ctx context.Context,
+	kubeClient client.Client,
+	cluster *state.Cluster,
+	stateNodes []*state.StateNode,
+	nodePools []*v1.NodePool,
+	instanceTypes map[string][]*cloudprovider.InstanceType,
+	pods []*corev1.Pod,
+	opts ...Options,
+) (topology.Simulation, error) {
+	return topology.Simulate(ctx, kubeClient, cluster, topology.Input{
+		PodsToSchedule:    pods,
+		StateNodes:        stateNodes,
+		NodePools:         nodePools,
+		InstanceTypes:     instanceTypes,
+		IgnorePreferences: option.Resolve(opts...).preferencePolicy == PreferencePolicyIgnore,
+	})
+}
+
+// NewScheduler returns a Scheduler that schedules through topo, the Simulation that NewTopology opened.
 func NewScheduler(
 	ctx context.Context,
 	kubeClient client.Client,
 	nodePools []*v1.NodePool,
 	cluster *state.Cluster,
 	stateNodes []*state.StateNode,
-	topology *Topology,
+	topo topology.Simulation,
 	instanceTypes map[string][]*cloudprovider.InstanceType,
 	daemonSetPods []*corev1.Pod,
 	recorder events.Recorder,
@@ -200,7 +222,7 @@ func NewScheduler(
 		uuid:                 uuid.NewUUID(),
 		kubeClient:           kubeClient,
 		nodeClaimTemplates:   templates,
-		topology:             topology,
+		topology:             topo,
 		cluster:              cluster,
 		daemonOverheadGroups: buildDaemonOverheadGroups(ctx, predictionStore, templates, daemonSetPods),
 		cachedPodData:        map[types.UID]*PodData{}, // cache pod data to avoid having to continually recompute it
@@ -269,7 +291,7 @@ type Scheduler struct {
 	cachedPodData        map[types.UID]*PodData                  // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
 	volumeReqsByPod      map[types.UID][]scheduling.Requirements // Volume topology requirement alternatives per pod
 	preferences          *Preferences
-	topology             *Topology
+	topology             topology.Simulation
 	cluster              *state.Cluster
 	recorder             events.Recorder
 	kubeClient           client.Client

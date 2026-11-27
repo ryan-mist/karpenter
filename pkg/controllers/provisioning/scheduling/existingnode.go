@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
+	"sigs.k8s.io/karpenter/pkg/state/topology"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
@@ -35,7 +36,7 @@ type ExistingNode struct {
 	cachedTaints    []v1.Taint      // Cache so we don't hae to re-construct the taints each time we attempt to schedule a pod
 
 	Pods                    []*v1.Pod
-	topology                *Topology
+	topology                topology.Simulation
 	remainingResources      v1.ResourceList
 	requirements            scheduling.Requirements
 	isUnderConsolidateAfter bool
@@ -44,7 +45,7 @@ type ExistingNode struct {
 	instanceType *cloudprovider.InstanceType
 }
 
-func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter bool) *ExistingNode {
+func NewExistingNode(n *state.StateNode, topo topology.Simulation, taints []v1.Taint, daemonResources v1.ResourceList, instanceType *cloudprovider.InstanceType, isUnderConsolidateAfter bool) *ExistingNode {
 	// The state node passed in here must be a deep copy from cluster state as we modify it
 	if instanceType != nil {
 		for driver, limit := range instanceType.VolumeAttachmentLimits {
@@ -67,14 +68,14 @@ func NewExistingNode(n *state.StateNode, topology *Topology, taints []v1.Taint, 
 		StateNode:               n,
 		cachedAvailable:         available,
 		cachedTaints:            taints,
-		topology:                topology,
+		topology:                topo,
 		remainingResources:      resources.Subtract(available, daemonResources),
 		requirements:            scheduling.NewLabelRequirements(n.Labels()),
 		isUnderConsolidateAfter: isUnderConsolidateAfter,
 		instanceType:            instanceType,
 	}
 	node.requirements.Add(scheduling.NewRequirement(v1.LabelHostname, v1.NodeSelectorOpIn, n.HostName()))
-	topology.Register(v1.LabelHostname, n.HostName())
+	topo.Register(v1.LabelHostname, n.HostName())
 	return node
 }
 
@@ -159,7 +160,7 @@ func (n *ExistingNode) tryVolumeAlternative(pod *v1.Pod, podData *PodData, baseR
 	// Check Topology Requirements
 	// NOTE: podData.StrictRequirements does NOT include volume requirements,
 	// ensuring TSC counting uses pod's original affinity.
-	topologyRequirements, err := n.topology.AddRequirements(pod, n.cachedTaints, podData.StrictRequirements, nodeRequirements)
+	topologyRequirements, err := n.topology.AddRequirements(pod, podData.StrictRequirements, topology.Target{Taints: n.cachedTaints, Requirements: nodeRequirements})
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +178,7 @@ func (n *ExistingNode) Add(ctx context.Context, pod *v1.Pod, podData *PodData, n
 	n.Pods = append(n.Pods, pod)
 	resources.SubtractFrom(n.remainingResources, podData.Requests)
 	n.requirements = nodeRequirements
-	n.topology.Record(pod, n.cachedTaints, nodeRequirements)
+	n.topology.Place(pod, topology.Target{Taints: n.cachedTaints, Requirements: nodeRequirements})
 	n.HostPortUsage().Add(pod, scheduling.GetHostPorts(pod))
 	n.VolumeUsage().Add(pod, volumes)
 	// Commit the DRA device allocation now that the placement decision is finalized. The Allocation handle is nil when
