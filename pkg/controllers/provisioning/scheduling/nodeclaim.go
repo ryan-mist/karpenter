@@ -35,6 +35,7 @@ import (
 	opts "sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
+	"sigs.k8s.io/karpenter/pkg/state/topology"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
@@ -46,7 +47,7 @@ type NodeClaim struct {
 	Pods                 []*corev1.Pod
 	volumes              scheduling.Volumes
 	reservationManager   *ReservationManager
-	topology             *Topology
+	topology             topology.Simulation
 	daemonOverheadGroups []DaemonOverheadGroup
 	hostname             string
 
@@ -88,7 +89,7 @@ var nodeID atomic.Int64
 
 func NewNodeClaim(
 	nodeClaimTemplate *NodeClaimTemplate,
-	topology *Topology,
+	topo topology.Simulation,
 	daemonOverheadGroups []DaemonOverheadGroup,
 	instanceTypes []*cloudprovider.InstanceType,
 	reservationManager *ReservationManager,
@@ -115,7 +116,7 @@ func NewNodeClaim(
 	return &NodeClaim{
 		NodeClaimTemplate:         template,
 		volumes:                   scheduling.Volumes{},
-		topology:                  topology,
+		topology:                  topo,
 		daemonOverheadGroups:      groupsForNodeClaim,
 		hostname:                  hostname,
 		reservedOfferings:         cloudprovider.Offerings{},
@@ -213,7 +214,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// affinity.
 	// NOTE: Topology requirements should come last since they can result in a single domain from a set of compatible
 	// domains. This can result in unnecessary failures from subsequent checks that narrow requirements.
-	topologyRequirements, err := n.topology.AddRequirements(pod, n.Spec.Taints, podData.StrictRequirements, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
+	topologyRequirements, err := n.topology.Requirements(pod, podData.StrictRequirements, topology.Target{Taints: n.Spec.Taints, Requirements: nodeClaimRequirements, Planned: true})
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -267,8 +268,7 @@ func (n *NodeClaim) Add(ctx context.Context, pod *corev1.Pod, podData *PodData, 
 	// Daemon overhead is excluded here to avoid double-counting
 	n.Spec.Resources.Requests = resources.Merge(n.Spec.Resources.Requests, podData.Requests)
 	n.Requirements = nodeClaimRequirements
-	n.topology.Register(corev1.LabelHostname, n.hostname)
-	n.topology.Record(pod, n.Spec.Taints, nodeClaimRequirements, scheduling.AllowUndefinedWellKnownLabels)
+	n.topology.Place(pod, topology.Target{Hostname: n.hostname, Taints: n.Spec.Taints, Requirements: nodeClaimRequirements, Planned: true})
 	hostPorts := scheduling.GetHostPorts(pod)
 	for _, group := range n.daemonOverheadGroups {
 		group.HostPortUsage.Add(pod, hostPorts)

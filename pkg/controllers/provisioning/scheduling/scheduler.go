@@ -52,6 +52,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
 	"sigs.k8s.io/karpenter/pkg/state/prediction"
+	"sigs.k8s.io/karpenter/pkg/state/topology"
 
 	"sigs.k8s.io/karpenter/pkg/utils/disruption"
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
@@ -141,13 +142,38 @@ var IsConsolidationSimulation = func(opts *options) {
 	opts.enforceConsolidateAfter = true
 }
 
+// NewTopology opens the topology simulation that a Scheduler built with the same pods, state nodes, NodePools, instance
+// types and options schedules through. It is the only place that translates scheduler Options into topology.Input.
+//
+// stateNodes must be the same state nodes that are passed to NewScheduler: the simulation registers their hostnames as
+// topology domains, which NewScheduler no longer does when it wraps them in ExistingNodes.
+func NewTopology(
+	ctx context.Context,
+	ts *topology.State,
+	stateNodes []*state.StateNode,
+	nodePools []*v1.NodePool,
+	instanceTypes map[string][]*cloudprovider.InstanceType,
+	pods []*corev1.Pod,
+	opts ...Options,
+) (topology.Simulation, error) {
+	return ts.Simulate(ctx, topology.Input{
+		Pods:              pods,
+		StateNodes:        stateNodes,
+		NodePools:         nodePools,
+		InstanceTypes:     instanceTypes,
+		IgnorePreferences: option.Resolve(opts...).preferencePolicy == PreferencePolicyIgnore,
+	})
+}
+
+// NewScheduler returns a Scheduler that schedules through topo, the Simulation that NewTopology opened over the same
+// stateNodes. The Scheduler owns topo from here on: Solve closes it, so a Scheduler is single-use.
 func NewScheduler(
 	ctx context.Context,
 	kubeClient client.Client,
 	nodePools []*v1.NodePool,
 	cluster *state.Cluster,
 	stateNodes []*state.StateNode,
-	topology *Topology,
+	topo topology.Simulation,
 	instanceTypes map[string][]*cloudprovider.InstanceType,
 	daemonSetPods []*corev1.Pod,
 	recorder events.Recorder,
@@ -200,7 +226,7 @@ func NewScheduler(
 		uuid:                 uuid.NewUUID(),
 		kubeClient:           kubeClient,
 		nodeClaimTemplates:   templates,
-		topology:             topology,
+		topology:             topo,
 		cluster:              cluster,
 		daemonOverheadGroups: buildDaemonOverheadGroups(ctx, predictionStore, templates, daemonSetPods),
 		cachedPodData:        map[types.UID]*PodData{}, // cache pod data to avoid having to continually recompute it
@@ -269,7 +295,7 @@ type Scheduler struct {
 	cachedPodData        map[types.UID]*PodData                  // (Pod Namespace/Name) -> pre-computed data for pods to avoid re-computation and memory usage
 	volumeReqsByPod      map[types.UID][]scheduling.Requirements // Volume topology requirement alternatives per pod
 	preferences          *Preferences
-	topology             *Topology
+	topology             topology.Simulation
 	cluster              *state.Cluster
 	recorder             events.Recorder
 	kubeClient           client.Client
@@ -475,8 +501,11 @@ func (r Results) TruncateInstanceTypes(ctx context.Context, maxInstanceTypes int
 	return r
 }
 
+// Solve schedules the pods and closes the scheduler's topology Simulation when it returns, so a Scheduler is single-use:
+// build a new one (with a new Simulation) for every Solve. The Results, and the topology errors they hold, stay valid.
 func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, error) {
 	defer metrics.Measure(DurationSeconds, map[string]string{ControllerLabel: injection.GetControllerName(ctx)})()
+	defer s.topology.Close()
 	// We loop trying to schedule unschedulable pods as long as we are making progress.  This solves a few
 	// issues including pods with affinity to another pod in the batch. We could topo-sort to solve this, but it wouldn't
 	// solve the problem of scheduling pods where a particular order is needed to prevent a max-skew violation. E.g. if we
@@ -517,7 +546,7 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 				break
 			}
 			podErrors[pod] = err
-			if e := s.topology.Update(ctx, pod); e != nil && !errors.Is(e, context.DeadlineExceeded) {
+			if e := s.topology.Refresh(ctx, pod); e != nil && !errors.Is(e, context.DeadlineExceeded) {
 				log.FromContext(ctx).Error(e, "failed updating topology")
 			}
 			// Update the cached podData since the pod was relaxed, and it could have changed its requirement set
@@ -581,7 +610,7 @@ func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
 		if relaxed := s.preferences.Relax(ctx, p); !relaxed {
 			return err
 		}
-		if e := s.topology.Update(ctx, p); e != nil && !errors.Is(e, context.DeadlineExceeded) {
+		if e := s.topology.Refresh(ctx, p); e != nil && !errors.Is(e, context.DeadlineExceeded) {
 			log.FromContext(ctx).Error(e, "failed updating topology")
 		}
 		// Update the cached podData since the pod was relaxed, and it could have changed its requirement set
@@ -905,7 +934,7 @@ func (s *Scheduler) sortExistingNodes() {
 // specific zone name if exactly one zone, "flexible" if multiple zones, "none" if no intersection.
 func (s *Scheduler) computeEffectiveZoneFromPod(pod *corev1.Pod) string {
 	podData := s.cachedPodData[pod.UID]
-	tscZoneValidDomains, satisfiable := s.topology.GetTopologyZoneConstraints(pod, podData.Requirements)
+	tscZoneValidDomains, satisfiable := s.topology.ZoneConstraints(pod, podData.Requirements)
 	if !satisfiable {
 		return "none"
 	}
