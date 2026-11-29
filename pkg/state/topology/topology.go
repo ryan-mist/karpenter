@@ -129,24 +129,24 @@ func (s *State) Simulate(ctx context.Context, in Input) (Simulation, error) {
 	for _, n := range in.StateNodes {
 		t.Register(corev1.LabelHostname, n.HostName())
 	}
-	return &simulation{topology: t}, nil
+	return &engineSimulation{topology: t}, nil
 }
 
-// simulation is a Simulation over today's topology engine. closed is written only by Close, which never overlaps the
+// engineSimulation is a Simulation over today's topology engine. closed is written only by Close, which never overlaps the
 // concurrent readers (see the Simulation contract), so it needs no lock.
-type simulation struct {
+type engineSimulation struct {
 	topology *engine.Topology
 	closed   bool
 }
 
-func (s *simulation) Refresh(ctx context.Context, pod *corev1.Pod) error {
+func (s *engineSimulation) Refresh(ctx context.Context, pod *corev1.Pod) error {
 	if s.closed {
 		return nil
 	}
 	return s.topology.Update(ctx, pod)
 }
 
-func (s *simulation) Requirements(pod *corev1.Pod, podRequirements scheduling.Requirements, target Target) (scheduling.Requirements, error) {
+func (s *engineSimulation) Requirements(pod *corev1.Pod, podRequirements scheduling.Requirements, target Target) (scheduling.Requirements, error) {
 	if s.closed {
 		return nil, errClosed
 	}
@@ -156,7 +156,7 @@ func (s *simulation) Requirements(pod *corev1.Pod, podRequirements scheduling.Re
 	return s.topology.AddRequirements(pod, target.Taints, podRequirements, target.Requirements)
 }
 
-func (s *simulation) Place(pod *corev1.Pod, target Target) {
+func (s *engineSimulation) Place(pod *corev1.Pod, target Target) {
 	if s.closed {
 		return
 	}
@@ -170,7 +170,7 @@ func (s *simulation) Place(pod *corev1.Pod, target Target) {
 	s.topology.Record(pod, target.Taints, target.Requirements)
 }
 
-func (s *simulation) ZoneConstraints(pod *corev1.Pod, podRequirements scheduling.Requirements) (sets.Set[string], bool) {
+func (s *engineSimulation) ZoneConstraints(pod *corev1.Pod, podRequirements scheduling.Requirements) (sets.Set[string], bool) {
 	if s.closed {
 		return nil, true
 	}
@@ -178,6 +178,6 @@ func (s *simulation) ZoneConstraints(pod *corev1.Pod, podRequirements scheduling
 }
 
 // Close marks the simulation closed. It holds nothing to release yet: a simulation's counts are its own.
-func (s *simulation) Close() {
+func (s *engineSimulation) Close() {
 	s.closed = true
 }
