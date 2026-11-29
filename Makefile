@@ -123,6 +123,17 @@ test: ## Run tests
 		--ginkgo.v \
 		-cover -coverprofile=coverage.out -outputdir=. -coverpkg=./...
 
+# The suites that must shadow simulations (each fails if it shadowed none); the others only report their count
+TOPOLOGY_SHADOW_EXPECT := pkg/state/topology,pkg/controllers/provisioning,pkg/controllers/provisioning/scheduling,pkg/controllers/disruption
+
+test-topology-shadow: ## Run the suites that simulate topology with every call compared against mainline's engine (-tags topologyshadow)
+	KARPENTER_TOPOLOGY_SHADOW=1 KARPENTER_TOPOLOGY_SHADOW_EXPECT=$(if $(FOCUS),,$(TOPOLOGY_SHADOW_EXPECT)) go test -tags topologyshadow \
+		./pkg/state/... ./pkg/scheduling/... ./pkg/utils/pod/... \
+		./pkg/controllers/provisioning/... ./pkg/controllers/disruption/... ./pkg/controllers/state/... \
+		./pkg/controllers/static/... \
+		-timeout 60m \
+		--ginkgo.focus="${FOCUS}"
+
 test-memory: ## Run memory usage tests for node overlay store
 	go test -v ./pkg/controllers/nodeoverlay/... -run TestMemoryUsage
 
@@ -208,4 +219,4 @@ download: ## Recursively "go mod download" on all directories where go.mod exist
 gen_instance_types:
 	go run kwok/tools/gen_instance_types.go > kwok/cloudprovider/instance_types.json
 
-.PHONY: help presubmit install-kwok uninstall-kwok build apply delete test test-memory test-dra e2etest-dra benchmark deflake karpenterlint test-karpenterlint vulncheck licenses verify download gen_instance_types setup-kind setup-kind-dra delete-kind-dra apply-with-kind-dra
+.PHONY: help presubmit install-kwok uninstall-kwok build apply delete test test-topology-shadow test-memory test-dra e2etest-dra benchmark deflake karpenterlint test-karpenterlint vulncheck licenses verify download gen_instance_types setup-kind setup-kind-dra delete-kind-dra apply-with-kind-dra

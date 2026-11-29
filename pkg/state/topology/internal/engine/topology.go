@@ -1,3 +1,5 @@
+//go:build topologyshadow
+
 /*
 Copyright The Kubernetes Authors.
 
@@ -61,7 +63,7 @@ type Topology struct {
 	// excludedPods are the pod UIDs of pods that are excluded from counting.  This is used so we can simulate
 	// moving pods to prevent them from being double counted.
 	excludedPods sets.Set[string]
-	cluster      *state.Cluster
+	cluster      AntiAffinityPods
 	stateNodes   []*state.StateNode
 	// recorded and registered are the placements and domains recorded and registered during the solve. Relaxing a pod
 	// can change the hash of its topology groups, so Update can create a group after pods were placed. countDomains
@@ -69,6 +71,13 @@ type Topology struct {
 	// that already existed.
 	recorded   []recordedPod
 	registered map[string]sets.Set[string]
+	// order, if set, returns the order in which the group with the hash breaks ties between domains
+	order func(hash uint64, inverse bool) func(domains []string)
+}
+
+// AntiAffinityPods is the part of state.Cluster the topology reads: the existing pods with required anti-affinity
+type AntiAffinityPods interface {
+	ForPodsWithAntiAffinity(func(p *corev1.Pod, n *corev1.Node) bool)
 }
 
 // recordedPod is a Record call: pod p was placed on a node with the given taints and requirements.
@@ -82,12 +91,15 @@ type recordedPod struct {
 func NewTopology(
 	ctx context.Context,
 	kubeClient client.Client,
-	cluster *state.Cluster,
+	cluster AntiAffinityPods,
 	stateNodes []*state.StateNode,
 	nodePools []*v1.NodePool,
 	instanceTypes map[string][]*cloudprovider.InstanceType,
 	pods []*corev1.Pod,
 	ignorePreferences bool,
+	// order, if not nil, returns the function that sorts domains into the order in which the group with the hash
+	// breaks ties between domains. Without it, ties are broken in map iteration order, as on mainline.
+	order func(hash uint64, inverse bool) func(domains []string),
 ) (*Topology, error) {
 	t := &Topology{
 		kubeClient:            kubeClient,
@@ -98,6 +110,7 @@ func NewTopology(
 		topologyGroups:        map[uint64]*TopologyGroup{},
 		inverseTopologyGroups: map[uint64]*TopologyGroup{},
 		excludedPods:          sets.New[string](),
+		order:                 order,
 	}
 
 	// these are the pods that we intend to schedule, so if they are currently in the cluster we shouldn't count them for
@@ -199,6 +212,7 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 				return err
 			}
 			t.replay(tg)
+			t.setOrder(tg, hash, false)
 			t.topologyGroups[hash] = tg
 		} else {
 			tg = existing
@@ -383,6 +397,7 @@ func (t *Topology) updateInverseAntiAffinity(ctx context.Context, pod *corev1.Po
 
 		hash := tg.Hash()
 		if existing, ok := t.inverseTopologyGroups[hash]; !ok {
+			t.setOrder(tg, hash, true)
 			t.inverseTopologyGroups[hash] = tg
 		} else {
 			tg = existing

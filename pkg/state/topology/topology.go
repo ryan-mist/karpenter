@@ -121,9 +121,19 @@ var errClosed = errors.New("topology simulation is closed")
 // Simulate opens a topology simulation for scheduling in.Pods onto in.StateNodes and onto new NodeClaims from
 // in.NodePools. It returns an error if a list it needs fails or the context is done, and then the Simulation is nil.
 func (s *State) Simulate(ctx context.Context, in Input) (Simulation, error) {
+	if newShadowSimulation != nil {
+		if sim, ok, err := newShadowSimulation(ctx, s, in); ok {
+			return sim, err
+		}
+	}
 	sim, err := newSimulation(ctx, s.kubeClient, s.cluster, in, rand.Uint64()) //nolint:gosec // seeds tie-breaking, not security
 	if err != nil {
 		return nil, err
 	}
 	return sim, nil
 }
+
+// newShadowSimulation, if set, returns a Simulation that compares the overlay engine with mainline's engine on every
+// call, and true, if the environment asks for it. It's only set in binaries built with the topologyshadow tag
+// (shadow.go), which production binaries never are.
+var newShadowSimulation func(ctx context.Context, s *State, in Input) (Simulation, bool, error)

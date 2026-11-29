@@ -1,3 +1,5 @@
+//go:build topologyshadow
+
 /*
 Copyright The Kubernetes Authors.
 

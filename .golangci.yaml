@@ -2,6 +2,8 @@ version: "2"
 run:
   build-tags:
     - test_performance
+    # the topology oracle and shadow (pkg/state/topology/shadow.go, internal/engine) only build with this tag
+    - topologyshadow
   tests: true
   timeout: 5m
 linters:

@@ -1,4 +1,4 @@
-//go:build test_performance
+//go:build test_performance && topologyshadow
 
 /*
 Copyright The Kubernetes Authors.

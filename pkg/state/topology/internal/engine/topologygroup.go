@@ -1,3 +1,5 @@
+//go:build topologyshadow
+
 /*
 Copyright The Kubernetes Authors.
 
@@ -70,6 +72,17 @@ type TopologyGroup struct {
 	owners       map[types.UID]struct{} // Pods that have this topology as a scheduling rule
 	domains      map[string]int32       // TODO(ellistarn) explore replacing with a minheap
 	emptyDomains sets.Set[string]       // domains for which we know that no pod exists
+	// order, if set, sorts domains into the order in which the group breaks ties (Topology.SetDomainOrder). Without
+	// it, ties are broken in map iteration order.
+	order func(domains []string)
+}
+
+// ordered returns the domains in the group's order: as given (map iteration order) without one
+func (t *TopologyGroup) ordered(domains []string) []string {
+	if t.order != nil {
+		t.order(domains)
+	}
+	return domains
 }
 
 func NewTopologyGroup(
@@ -138,6 +151,15 @@ func (t *TopologyGroup) Get(pod *corev1.Pod, podDomains, nodeDomains *scheduling
 	default:
 		panic(fmt.Sprintf("Unrecognized topology group type: %s", t.Type))
 	}
+}
+
+// domainList returns the group's domains in its order
+func (t *TopologyGroup) domainList() []string {
+	domains := make([]string, 0, len(t.domains))
+	for domain := range t.domains {
+		domains = append(domains, domain)
+	}
+	return t.ordered(domains)
 }
 
 func (t *TopologyGroup) Record(domains ...string) {
@@ -255,7 +277,7 @@ func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, no
 	// This is particularly useful when considering the hostname topology key that can have a
 	// lot of t.domains but only a single nodeDomain
 	if nodeDomains.Operator() == corev1.NodeSelectorOpIn {
-		for _, domain := range nodeDomains.Values() {
+		for _, domain := range t.ordered(nodeDomains.Values()) {
 			if count, ok := t.domains[domain]; ok {
 				if selfSelecting {
 					count++
@@ -270,7 +292,7 @@ func (t *TopologyGroup) nextDomainTopologySpread(pod *corev1.Pod, podDomains, no
 			}
 		}
 	} else {
-		for domain := range t.domains {
+		for _, domain := range t.domainList() {
 			// but we can only choose from the node domains
 			if nodeDomains.Has(domain) {
 				// comment from kube-scheduler regarding the viable choices to schedule to based on skew is:
@@ -367,7 +389,7 @@ func (t *TopologyGroup) nextDomainAffinity(pod *corev1.Pod, podDomains *scheduli
 		// this causes us to pick the domain that the existing in-flight node is already in if possible instead of picking
 		// a random viable domain.
 		intersected := podDomains.Intersection(nodeDomains)
-		for domain := range t.domains {
+		for _, domain := range t.domainList() {
 			if intersected.Has(domain) {
 				options.Insert(domain)
 				break
@@ -375,7 +397,7 @@ func (t *TopologyGroup) nextDomainAffinity(pod *corev1.Pod, podDomains *scheduli
 		}
 
 		// and if there are no node domains, just return the first random domain that is viable
-		for domain := range t.domains {
+		for _, domain := range t.domainList() {
 			if podDomains.Has(domain) {
 				options.Insert(domain)
 				break
