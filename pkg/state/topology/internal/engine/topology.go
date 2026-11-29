@@ -63,6 +63,20 @@ type Topology struct {
 	excludedPods sets.Set[string]
 	cluster      *state.Cluster
 	stateNodes   []*state.StateNode
+	// recorded and registered are the placements and domains recorded and registered during the solve. Relaxing a pod
+	// can change the hash of its topology groups, so Update can create a group after pods were placed. countDomains
+	// only counts the pods in the cluster, so the new group replays these to see the same placements as the groups
+	// that already existed.
+	recorded   []recordedPod
+	registered map[string]sets.Set[string]
+}
+
+// recordedPod is a Record call: pod p was placed on a node with the given taints and requirements.
+type recordedPod struct {
+	pod                  *corev1.Pod
+	taints               []corev1.Taint
+	requirements         scheduling.Requirements
+	compatibilityOptions []option.Function[scheduling.CompatibilityOptions]
 }
 
 func NewTopology(
@@ -184,6 +198,7 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 			if err := t.countDomains(ctx, tg); err != nil {
 				return err
 			}
+			t.replay(tg)
 			t.topologyGroups[hash] = tg
 		} else {
 			tg = existing
@@ -195,20 +210,10 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 
 // Record records the topology changes given that pod p schedule on a node with the given requirements
 func (t *Topology) Record(p *corev1.Pod, taints []corev1.Taint, requirements scheduling.Requirements, compatibilityOptions ...option.Function[scheduling.CompatibilityOptions]) {
+	t.recorded = append(t.recorded, recordedPod{pod: p, taints: taints, requirements: requirements, compatibilityOptions: compatibilityOptions})
 	// once we've committed to a domain, we record the usage in every topology that cares about it
 	for _, tg := range t.topologyGroups {
-		if tg.Counts(p, taints, requirements, compatibilityOptions...) {
-			domains := requirements.Get(tg.Key)
-			if tg.Type == TopologyTypePodAntiAffinity {
-				// for anti-affinity topologies we need to block out all possible domains that the pod could land in
-				tg.Record(domains.Values()...)
-			} else {
-				// but for affinity & topology spread, we can only record the domain if we know the specific domain we land in
-				if domains.Len() == 1 {
-					tg.Record(domains.Values()[0])
-				}
-			}
-		}
+		record(tg, p, taints, requirements, compatibilityOptions...)
 	}
 	// for anti-affinities, we record where the pods could be, even if
 	// requirements haven't collapsed to a single value.
@@ -216,6 +221,34 @@ func (t *Topology) Record(p *corev1.Pod, taints []corev1.Taint, requirements sch
 		if tg.IsOwnedBy(p.UID) {
 			tg.Record(requirements.Get(tg.Key).Values()...)
 		}
+	}
+}
+
+// record records pod p in the group if the group counts it, given that p schedules on a node with the given taints
+// and requirements
+func record(tg *TopologyGroup, p *corev1.Pod, taints []corev1.Taint, requirements scheduling.Requirements, compatibilityOptions ...option.Function[scheduling.CompatibilityOptions]) {
+	if !tg.Counts(p, taints, requirements, compatibilityOptions...) {
+		return
+	}
+	domains := requirements.Get(tg.Key)
+	if tg.Type == TopologyTypePodAntiAffinity {
+		// for anti-affinity topologies we need to block out all possible domains that the pod could land in
+		tg.Record(domains.Values()...)
+	} else {
+		// but for affinity & topology spread, we can only record the domain if we know the specific domain we land in
+		if domains.Len() == 1 {
+			tg.Record(domains.Values()[0])
+		}
+	}
+}
+
+// replay registers the domains and records the pods that were registered and recorded before the group was created.
+// The requirements of a recorded pod aren't modified while scheduling, so the group records the same domains that
+// the groups which existed at the time did.
+func (t *Topology) replay(tg *TopologyGroup) {
+	tg.Register(t.registered[tg.Key].UnsortedList()...)
+	for _, r := range t.recorded {
+		record(tg, r.pod, r.taints, r.requirements, r.compatibilityOptions...)
 	}
 }
 
@@ -282,6 +315,13 @@ func (t *Topology) GetTopologyZoneConstraints(p *corev1.Pod, podRequirements sch
 
 // Register is used to register a domain as available across topologies for the given topology key.
 func (t *Topology) Register(topologyKey string, domain string) {
+	if t.registered == nil {
+		t.registered = map[string]sets.Set[string]{}
+	}
+	if t.registered[topologyKey] == nil {
+		t.registered[topologyKey] = sets.New[string]()
+	}
+	t.registered[topologyKey].Insert(domain)
 	for _, tg := range t.topologyGroups {
 		if tg.Key == topologyKey {
 			tg.Register(domain)
@@ -296,6 +336,7 @@ func (t *Topology) Register(topologyKey string, domain string) {
 
 // Unregister is used to unregister a domain as available across topologies for the given topology key.
 func (t *Topology) Unregister(topologyKey string, domain string) {
+	t.registered[topologyKey].Delete(domain)
 	for _, topology := range t.topologyGroups {
 		if topology.Key == topologyKey {
 			topology.Unregister(domain)

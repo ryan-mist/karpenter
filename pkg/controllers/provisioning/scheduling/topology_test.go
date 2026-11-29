@@ -3459,6 +3459,80 @@ var _ = Describe("Topology", func() {
 	})
 })
 
+var _ = Describe("Topology Relaxation", func() {
+	labels := map[string]string{"test": "test"}
+	namedPods := func(prefix string, count int, opts test.PodOptions) []*corev1.Pod {
+		var pods []*corev1.Pod
+		for i := range count {
+			o := opts
+			o.ObjectMeta = metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", prefix, i), Labels: opts.Labels}
+			pods = append(pods, test.UnschedulablePod(o))
+		}
+		return pods
+	}
+	nodePoolWith := func(name string, zones []string, taints ...corev1.Taint) *v1.NodePool {
+		return test.NodePool(v1.NodePool{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1.NodePoolSpec{
+				Template: v1.NodeClaimTemplate{
+					Spec: v1.NodeClaimTemplateSpec{
+						Requirements: []v1.NodeSelectorRequirementWithMinValues{
+							{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: zones},
+						},
+						Taints: taints,
+					},
+				},
+			},
+		})
+	}
+	allZones := []string{"test-zone-1", "test-zone-2", "test-zone-3"}
+	// Relaxing a pod can change its topology groups' hashes (e.g. by adding a PreferNoSchedule toleration), so
+	// Topology.Update can create a group in the middle of a solve. That group has to count the pods already placed in
+	// the same solve, not just the pods bound in the cluster.
+	preferNoSchedule := corev1.Taint{Key: "prefer", Value: "true", Effect: corev1.TaintEffectPreferNoSchedule}
+	It("should only bootstrap self pod affinity once when relaxation adds a toleration", func() {
+		ExpectApplied(ctx, env.Client, nodePoolWith("default", allZones, preferNoSchedule))
+		// Each pod requires a node with another pod of the group and forbids one, so only the first pod placed can
+		// schedule, by bootstrapping its affinity. The second pod fails, and is relaxed until it tolerates the
+		// PreferNoSchedule taint.
+		terms := []corev1.PodAffinityTerm{{LabelSelector: &metav1.LabelSelector{MatchLabels: labels}, TopologyKey: corev1.LabelHostname}}
+		pods := namedPods("self", 2, test.PodOptions{
+			ObjectMeta:          metav1.ObjectMeta{Labels: labels},
+			PodRequirements:     terms,
+			PodAntiRequirements: terms,
+			Tolerations:         []corev1.Toleration{{Key: preferNoSchedule.Key, Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectPreferNoSchedule}},
+		})
+		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		scheduled := lo.Filter(pods, func(p *corev1.Pod, _ int) bool {
+			return ExpectPodExists(ctx, env.Client, p.Name, p.Namespace).Spec.NodeName != ""
+		})
+		Expect(scheduled).To(HaveLen(1))
+	})
+	It("should count pods placed earlier in the solve for a spread group created by relaxation", func() {
+		// test-zone-2 is only offered by a NodePool with a PreferNoSchedule taint, which pods only tolerate once relaxed.
+		ExpectApplied(ctx, env.Client,
+			nodePoolWith("untainted", []string{"test-zone-1"}),
+			nodePoolWith("tainted", []string{"test-zone-2"}, preferNoSchedule),
+		)
+		tsc := corev1.TopologySpreadConstraint{
+			TopologyKey:       corev1.LabelTopologyZone,
+			WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: labels},
+			MaxSkew:           1,
+		}
+		pods := namedPods("spread", 2, test.PodOptions{
+			ObjectMeta:                metav1.ObjectMeta{Labels: labels},
+			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{tsc},
+		})
+		ExpectProvisioned(ctx, env.Client, cluster, cloudProvider, prov, pods...)
+		for _, p := range pods {
+			ExpectScheduled(ctx, env.Client, p)
+		}
+		// The first pod lands in test-zone-1. The second fails until relaxed, after which it must go to test-zone-2.
+		ExpectSkew(ctx, env.Client, "default", &tsc).To(ConsistOf(1, 1))
+	})
+})
+
 var _ = Describe("Taints", func() {
 	var nodePool *v1.NodePool
 	BeforeEach(func() {
