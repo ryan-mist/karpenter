@@ -69,6 +69,8 @@ type simulation struct {
 	// change the hash of its groups) replays them, so that it sees the same placements as the groups that already
 	// existed.
 	placed []placement
+	// closed is set by Close, which never overlaps the concurrent readers (see the Simulation contract)
+	closed bool
 }
 
 var _ Simulation = (*simulation)(nil)
@@ -155,6 +157,9 @@ func (t topologyError) Error() string {
 // relaxation of a preference to properly break the topology <-> owner relationship so that the preferred topology will
 // no longer influence scheduling.
 func (t *simulation) Refresh(ctx context.Context, p *corev1.Pod) error {
+	if t.closed {
+		return nil
+	}
 	t.index.removeOwner(p.UID)
 
 	if (t.ignorePreferences && pod.HasRequiredPodAntiAffinity(p)) || (!t.ignorePreferences && pod.HasPodAntiAffinity(p)) {
@@ -214,6 +219,9 @@ func (t *simulation) newGroup(ctx context.Context, id *groupIdentity, p *corev1.
 // Place records the topology changes given that pod p schedules on the target with its final requirements. The
 // target's hostname, if set, is registered first, as mainline's NodeClaim.Add does.
 func (t *simulation) Place(p *corev1.Pod, target Target) {
+	if t.closed {
+		return
+	}
 	if target.Hostname != "" {
 		t.registerHost(target.Hostname)
 	}
@@ -255,6 +263,9 @@ func record(tg *topologyGroup, pl *placement) {
 // topology spreads, affinities, anti-affinities or inverse anti-affinities. It returns these newly tightened
 // requirements, or an error in the case of a set of requirements that cannot be satisfied.
 func (t *simulation) Requirements(p *corev1.Pod, podRequirements scheduling.Requirements, target Target) (scheduling.Requirements, error) {
+	if t.closed {
+		return nil, errClosed
+	}
 	nodeRequirements := target.Requirements
 	requirements := scheduling.NewRequirements(nodeRequirements.Values()...)
 	var err error
@@ -306,6 +317,9 @@ func (t *simulation) forEachEntry(p *corev1.Pod, podRequirements scheduling.Requ
 // ZoneConstraints returns the set of valid zones from all topology constraints that use the zone topology key for the
 // given pod, along with whether the constraints are satisfiable.
 func (t *simulation) ZoneConstraints(p *corev1.Pod, podRequirements scheduling.Requirements) (sets.Set[string], bool) {
+	if t.closed {
+		return nil, true
+	}
 	var result sets.Set[string]
 	for _, tg := range t.index.ownedBy(p.UID) {
 		if tg.Key != corev1.LabelTopologyZone {
@@ -333,8 +347,12 @@ func (t *simulation) ZoneConstraints(p *corev1.Pod, podRequirements scheduling.R
 	return result, true
 }
 
-// Close holds nothing to release: the simulation's groups and counts are its own, and go with it.
-func (t *simulation) Close() {}
+// Close ends the simulation and drops what only later calls would need: the count source (its counts and nodes), the
+// placements, the universes and the state nodes' presence. The groups stay, so that returned errors stay renderable.
+func (t *simulation) Close() {
+	t.closed = true
+	t.src, t.placed, t.universes, t.presence, t.domainSources = nil, nil, nil, nil, nil
+}
 
 // updateInverseAffinities tracks the topologies of the required anti-affinity terms of the existing pods, other than
 // the excluded pods, so that the pods they select can't schedule into the domains the existing pods are in.
