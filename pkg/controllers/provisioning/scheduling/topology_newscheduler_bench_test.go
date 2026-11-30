@@ -23,7 +23,6 @@ import (
 	"testing"
 
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
-	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
 )
 
 // benchSchedulerSink keeps the benchmarked schedulers alive so the compiler can't drop their construction.
@@ -37,7 +36,7 @@ func BenchmarkTopologyAndNewScheduler(b *testing.B) {
 		s := Scenario{Nodes: n, PodsPerNode: 10, NodePools: 1, DaemonSets: 0}
 		b.Run(fmt.Sprintf("vector=nodes/n=%d", n), func(b *testing.B) {
 			f := *buildScenario(b, s) // a copy: the fixture is cached and shared with other benchmarks
-			ts := topologystate.NewState(f.clk, f.client, f.cluster)
+			ts := benchTopologyState(f.ctx, f.clk, f.client, f.cluster)
 			pods := makeDiversePods(s.Nodes * s.PodsPerNode)
 			b.ReportAllocs()
 			b.ResetTimer()

@@ -62,6 +62,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
+	"sigs.k8s.io/karpenter/pkg/state/topology/topologytest"
 	"sigs.k8s.io/karpenter/pkg/test"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
@@ -649,7 +650,7 @@ func solve(ctx context.Context, t *caseT, cfg Config, s scenario) (scheduling.Re
 	}}).Build()
 	cp := drawnInstanceTypes{CloudProvider: cfg.CloudProvider, its: s.its}
 	cluster := state.NewCluster(clock.RealClock{}, kubeClient, cp)
-	prov := provisioning.NewProvisioner(kubeClient, events.NewRecorder(&record.FakeRecorder{}), cp, cluster, clock.RealClock{}, nil, nil, nil, nil)
+	prov := provisioning.NewProvisioner(kubeClient, events.NewRecorder(&record.FakeRecorder{}), cp, cluster, clock.RealClock{}, nil, nil, nil, topologytest.NewState(ctx, clock.RealClock{}, kubeClient, cluster))
 	opts := *options.FromContext(ctx)
 	opts.MinValuesPolicy = s.minValuesPolicy
 	// Scheduling logs bury the failure report.

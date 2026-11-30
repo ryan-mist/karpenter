@@ -48,7 +48,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/logging"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
-	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -243,7 +242,7 @@ func setupScheduler(ctx context.Context, pods []*corev1.Pod, opts ...scheduling.
 	client := fakecr.NewFakeClient()
 	clock := &clock.RealClock{}
 	cluster = state.NewCluster(clock, client, cloudProvider)
-	topology, err := scheduling.NewTopology(ctx, topologystate.NewState(clock, client, cluster), nil, []*v1.NodePool{nodePool}, map[string][]*cloudprovider.InstanceType{
+	topology, err := scheduling.NewTopology(ctx, benchTopologyState(ctx, clock, client, cluster), nil, []*v1.NodePool{nodePool}, map[string][]*cloudprovider.InstanceType{
 		nodePool.Name: instanceTypes,
 	}, pods, opts...)
 	if err != nil {
