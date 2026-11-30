@@ -142,7 +142,7 @@ func (a *adv) run(ignore bool, drive func(sim *shadowSimulation, report func(str
 		}
 	}()
 	in := Input{Pods: a.f.pods, StateNodes: a.f.stateNodes, NodePools: a.f.nodePools, InstanceTypes: a.f.instanceTypes, IgnorePreferences: ignore}
-	sim, err := newShadow(a.ctx, a.f.kube, a.f.cluster, in, uint64(a.g.r.Int63()), report, true) //nolint:gosec
+	sim, err := newShadow(a.ctx, a.f.kube, a.f.cluster, in, uint64(a.g.r.Int63()), report, true, listSources) //nolint:gosec
 	if err != nil {
 		return append(mismatches, "simulate error: "+err.Error())
 	}
@@ -453,8 +453,8 @@ func TestAdvInverseOrder(t *testing.T) {
 				break
 			}
 		}
-		o1 := lo.Must(newSimulation(a.ctx, a.f.kube, a.f.cluster, in, 1))
-		o2 := lo.Must(newSimulation(a.ctx, a.f.kube, reversed, in, 1))
+		o1 := lo.Must(newSimulation(a.ctx, a.f.kube, a.f.cluster, in, 1, listSources))
+		o2 := lo.Must(newSimulation(a.ctx, a.f.kube, reversed, in, 1, listSources))
 		for h, tg := range o1.inverseGroups {
 			if !maps.Equal(tg.domainCounts(), o2.inverseGroups[h].domainCounts()) {
 				orderDependentOverlay++
@@ -642,7 +642,7 @@ func TestAdvConcurrent(t *testing.T) {
 		g.nodePools(f)
 		g.pendingPods(f)
 		in := Input{Pods: f.pods, StateNodes: f.stateNodes, NodePools: f.nodePools, InstanceTypes: f.instanceTypes}
-		sim, err := newSimulation(ctx, f.kube, f.cluster, in, uint64(seed)) //nolint:gosec
+		sim, err := newSimulation(ctx, f.kube, f.cluster, in, uint64(seed), listSources) //nolint:gosec
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -735,7 +735,7 @@ func TestAdvWideSeeds(t *testing.T) {
 						m = []string{fmt.Sprint("panic ", r)}
 					}
 				}()
-				return runDifferential(seed, ignore, stats)
+				return runDifferential(seed, ignore, false, stats)
 			}(); len(m) > 0 {
 				bad++
 				if bad < 20 {

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakecr "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -43,21 +45,23 @@ import (
 // every call of the overlay engine with mainline's engine, and every group after every call.
 
 var _ = Describe("Shadow differential", func() {
-	for _, ignore := range []bool{false, true} {
-		It(fmt.Sprintf("should make the same decisions as mainline's engine (ignorePreferences=%v)", ignore), func() {
-			stats := &diffStats{}
-			for seed := range int64(400) {
-				Expect(runDifferential(seed, ignore, stats)).To(BeEmpty(), "seed %d", seed)
-			}
-			// the fixtures exercise every kind of decision
-			GinkgoWriter.Printf("stats %+v\n", *stats)
-			Expect(stats.groups).To(BeNumerically(">", 2000))
-			Expect(stats.inverse).To(BeNumerically(">", 200))
-			Expect(stats.ordered).To(BeNumerically(">", 500))
-			Expect(stats.placed).To(BeNumerically(">", 1500))
-			Expect(stats.failed).To(BeNumerically(">", 500))
-			Expect(stats.relaxed).To(BeNumerically(">", 200))
-		})
+	for _, index := range []bool{false, true} {
+		for _, ignore := range []bool{false, true} {
+			It(fmt.Sprintf("should make the same decisions as mainline's engine (ignorePreferences=%v, index=%v)", ignore, index), func() {
+				stats := &diffStats{}
+				for seed := range int64(400) {
+					Expect(runDifferential(seed, ignore, index, stats)).To(BeEmpty(), "seed %d", seed)
+				}
+				// the fixtures exercise every kind of decision
+				GinkgoWriter.Printf("stats %+v\n", *stats)
+				Expect(stats.groups).To(BeNumerically(">", 2000))
+				Expect(stats.inverse).To(BeNumerically(">", 200))
+				Expect(stats.ordered).To(BeNumerically(">", 500))
+				Expect(stats.placed).To(BeNumerically(">", 1500))
+				Expect(stats.failed).To(BeNumerically(">", 500))
+				Expect(stats.relaxed).To(BeNumerically(">", 200))
+			})
+		}
 	}
 })
 
@@ -67,7 +71,7 @@ func FuzzShadow(f *testing.F) {
 		f.Add(seed, false)
 	}
 	f.Fuzz(func(t *testing.T, seed int64, ignore bool) {
-		if mismatches := runDifferential(seed, ignore, &diffStats{}); len(mismatches) > 0 {
+		if mismatches := runDifferential(seed, ignore, seed%2 == 1, &diffStats{}); len(mismatches) > 0 {
 			t.Fatalf("seed %d: %v", seed, mismatches)
 		}
 	})
@@ -319,7 +323,7 @@ func must(err error) {
 
 // runDifferential builds a random cluster and schedules a random workload through a shadow simulation, returning the
 // differences it found
-func runDifferential(seed int64, ignore bool, stats *diffStats) []string {
+func runDifferential(seed int64, ignore, index bool, stats *diffStats) []string {
 	ctx := context.Background()
 	g := &diffGen{r: rand.New(rand.NewSource(seed))} //nolint:gosec // deterministic seed for reproducible test inputs
 	f := &diffFixture{kube: fakecr.NewClientBuilder().Build(), cluster: &fakeAntiAffinityPods{}, instanceTypes: map[string][]*cloudprovider.InstanceType{}}
@@ -334,7 +338,26 @@ func runDifferential(seed int64, ignore bool, stats *diffStats) []string {
 	var mismatches []string
 	report := func(m string) { mismatches = append(mismatches, m) }
 	in := Input{Pods: f.pods, StateNodes: f.stateNodes, NodePools: f.nodePools, InstanceTypes: f.instanceTypes, IgnorePreferences: ignore}
-	sim, err := newShadow(ctx, f.kube, f.cluster, in, uint64(seed), report, true) //nolint:gosec // seeds are small and non-negative
+	sources := listSources
+	if index {
+		// the overlay counts from an index fed with the fixture's pods and nodes; mainline's engine lists them
+		s := NewState(clocktesting.NewFakeClock(time.Now()), f.kube, nil, WithIndex(true))
+		nodes := &corev1.NodeList{}
+		must(f.kube.List(ctx, nodes))
+		for i := range nodes.Items {
+			s.UpdateNode(&nodes.Items[i])
+		}
+		pods := &corev1.PodList{}
+		must(f.kube.List(ctx, pods))
+		for i := range pods.Items {
+			s.UpdatePod(&pods.Items[i])
+		}
+		s.SetSynced(func() bool { return true })
+		var source string
+		sources, source = s.sources()
+		Expect(source).To(Equal(sourceIndex))
+	}
+	sim, err := newShadow(ctx, f.kube, f.cluster, in, uint64(seed), report, true, sources) //nolint:gosec // seeds are small and non-negative
 	if err != nil {
 		return append(mismatches, err.Error())
 	}

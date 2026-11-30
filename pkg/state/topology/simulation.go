@@ -49,7 +49,10 @@ type simulation struct {
 	seed uint64
 	// dicts intern the domains of dense keys, for this simulation only
 	dicts domainDicts
-	src   *listSource
+	src   countSource
+	// pending are the groups created before the source is pinned (by the initial Refresh of Input.Pods), whose counts
+	// and domains are filled in once it is (see newSimulation). It's nil afterwards.
+	pending []pendingGroup
 	// groups and inverseGroups are keyed by the group's hash, which identifies it (groupIdentity). Anti-affinity works
 	// both ways (if a zone has a pod foo with anti-affinity to a pod bar, we can't schedule bar to that zone, even
 	// though bar has no anti affinity terms on it), so the inverse groups track the domains of the pods with required
@@ -75,6 +78,21 @@ type simulation struct {
 
 var _ Simulation = (*simulation)(nil)
 
+// pendingGroup is a group created before the count source was pinned, with the pod that created it
+type pendingGroup struct {
+	tg  *topologyGroup
+	pod *corev1.Pod
+}
+
+// sourceFactory returns the count source of a simulation, with the simulation's kube client and dictionaries and the
+// pods it excludes (Input.Pods), as a set and as given
+type sourceFactory func(kubeClient client.Client, dicts domainDicts, excluded sets.Set[types.UID], pods []*corev1.Pod) countSource
+
+// listSources is the sourceFactory of list mode
+func listSources(kubeClient client.Client, dicts domainDicts, excluded sets.Set[types.UID], _ []*corev1.Pod) countSource {
+	return newListSource(kubeClient, dicts, excluded)
+}
+
 // placement is a Place call: pod was placed on a node with the taints and requirements
 type placement struct {
 	pod          *corev1.Pod
@@ -82,7 +100,10 @@ type placement struct {
 	requirements scheduling.Requirements
 }
 
-func newSimulation(ctx context.Context, kubeClient client.Client, cluster antiAffinityPods, in Input, seed uint64) (*simulation, error) {
+// newSimulation returns the simulation. The groups of in.Pods are created first, then the count source is pinned with
+// their count keys, so that an index source registers them together and reads them from one snapshot, and then the
+// groups get their counts.
+func newSimulation(ctx context.Context, kubeClient client.Client, cluster antiAffinityPods, in Input, seed uint64, sources sourceFactory) (*simulation, error) {
 	dicts := domainDicts{}
 	excluded := sets.New[types.UID]()
 	for _, p := range in.Pods {
@@ -94,7 +115,8 @@ func newSimulation(ctx context.Context, kubeClient client.Client, cluster antiAf
 		ignorePreferences: in.IgnorePreferences,
 		seed:              seed,
 		dicts:             dicts,
-		src:               newListSource(kubeClient, dicts, excluded),
+		src:               sources(kubeClient, dicts, excluded, in.Pods),
+		pending:           []pendingGroup{},
 		groups:            map[uint64]*topologyGroup{},
 		inverseGroups:     map[uint64]*topologyGroup{},
 		index:             newTopologyGroupIndex(),
@@ -110,6 +132,9 @@ func newSimulation(ctx context.Context, kubeClient client.Client, cluster antiAf
 	}
 	if errs != nil {
 		return nil, errs
+	}
+	if err := t.initPending(ctx); err != nil {
+		return nil, err
 	}
 	// Every state node is a candidate host, so register its hostname as a domain, after the pods' groups exist, as
 	// the scheduler did when it wrapped each state node in an ExistingNode
@@ -190,19 +215,54 @@ func (t *simulation) Refresh(ctx context.Context, p *corev1.Pod) error {
 	return nil
 }
 
-// newGroup creates the group: the universe's domains that it seeds with (filtered by the creating pod's tolerations
-// unless it ignores taints), the domains of the state nodes that pass its node filter, the counts of the existing
-// pods, and the simulation's earlier placements and registered hostnames.
+// newGroup creates the group. Before the count source is pinned, the group is pending: initPending initializes it.
 func (t *simulation) newGroup(ctx context.Context, id *groupIdentity, p *corev1.Pod) (*topologyGroup, error) {
+	tg := newTopologyGroup(id, t.rotation(id.Hash()))
+	if t.pending != nil {
+		t.pending = append(t.pending, pendingGroup{tg: tg, pod: p})
+		return tg, nil
+	}
+	if err := t.initGroup(ctx, tg, p); err != nil {
+		return nil, err
+	}
+	return tg, nil
+}
+
+// initPending pins the count source with the pending groups' count keys and initializes the groups. Nothing reads a
+// group's domains or counts before then: the initial Refresh calls only create groups and add owners.
+func (t *simulation) initPending(ctx context.Context) error {
+	pending := t.pending
+	t.pending = nil
+	keys := make([]*countKey, 0, len(pending))
+	seen := sets.New[string]()
+	for _, pg := range pending {
+		if key := pg.tg.counts(); !seen.Has(key.id) {
+			seen.Insert(key.id)
+			keys = append(keys, key)
+		}
+	}
+	t.src.pin(keys)
+	for _, pg := range pending {
+		if err := t.initGroup(ctx, pg.tg, pg.pod); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// initGroup initializes the group created by the pod: the universe's domains that it seeds with (filtered by the
+// creating pod's tolerations unless it ignores taints), the domains of the state nodes that pass its node filter, the
+// counts of the existing pods, and the simulation's earlier placements and registered hostnames.
+func (t *simulation) initGroup(ctx context.Context, tg *topologyGroup, p *corev1.Pod) error {
+	id := tg.groupIdentity
 	key := id.counts()
 	base, err := t.src.counts(ctx, key)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	u := t.universe(id.Key)
 	seed := u.seed(id.nodeFilter.TaintPolicy, p.Spec.Tolerations)
 	presence := t.presence.get(id.Key, key.filter, t.dicts.get(id.Key))
-	tg := newTopologyGroup(id, t.rotation(id.Hash()))
 	if u.dense {
 		tg.initDense(u.dict, base, &seed.mask, &presence.mask)
 	} else {
@@ -213,7 +273,7 @@ func (t *simulation) newGroup(ctx context.Context, id *groupIdentity, p *corev1.
 	for i := range t.placed {
 		record(tg, &t.placed[i])
 	}
-	return tg, nil
+	return nil
 }
 
 // Place records the topology changes given that pod p schedules on the target with its final requirements. The
@@ -347,8 +407,10 @@ func (t *simulation) ZoneConstraints(p *corev1.Pod, podRequirements scheduling.R
 	return result, true
 }
 
-// Close ends the simulation and drops what only later calls would need: the count source (its counts and nodes), the
-// placements, the universes and the state nodes' presence. The groups stay, so that returned errors stay renderable.
+// Close ends the simulation and drops its references to what only later calls would need: the count source (its
+// counts and nodes, and in index mode the pinned snapshot), the placements, the universes and the state nodes'
+// presence. The groups stay, so that returned errors stay renderable; hostname groups keep sharing the snapshot's
+// count maps, so a closed Simulation that's still referenced keeps those alive.
 func (t *simulation) Close() {
 	t.closed = true
 	t.src, t.placed, t.universes, t.presence, t.domainSources = nil, nil, nil, nil, nil

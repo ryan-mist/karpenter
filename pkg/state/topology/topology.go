@@ -24,9 +24,19 @@ limitations under the License.
 // simulation opens a Simulation with State.Simulate, places pods through it, and closes it. The scheduler never sees
 // counts, count keys or topology groups.
 //
-// Each Simulation counts existing pods by listing them from the kube client's cache, once for each set of counts it
-// needs (count key), and overlays those counts with its own placements, which only it sees. Nothing is kept between
-// simulations.
+// Each Simulation overlays the counts of existing pods with its own placements, which only it sees. Where the counts
+// come from is the State's choice, invisible to the scheduler:
+//   - list mode (the default, and while the index hasn't synced): each Simulation lists the pods from the kube
+//     client's cache, once for each set of counts it needs (count key). Nothing is kept between simulations.
+//   - index mode (WithIndex, feature gate TopologyState): the State keeps an index of pod and node facts, fed through
+//     UpdatePod, DeletePod, UpdateNode and DeleteNode by the informer feed (state/informer.NewTopologyController), and
+//     maintains the counts of every count key a simulation has used, incrementally, until it goes unused (GC). Each
+//     Simulation reads one immutable snapshot of the index, pinned when it opens. The index trails the informer cache
+//     by the event handlers' queue: for a few milliseconds a pod the cache already shows bound may not be counted yet
+//     (list mode reads the cache itself). The pods a simulation schedules are excluded in both modes.
+//
+// In both modes the existing pods' required anti-affinity terms are read from state.Cluster once per Simulation, and
+// namespace selectors are listed from the kube client.
 package topology
 
 import (
@@ -211,20 +221,39 @@ var errClosed = errors.New("topology simulation is closed")
 
 // Simulate opens a topology simulation for scheduling in.Pods onto in.StateNodes and onto new NodeClaims from
 // in.NodePools. It returns an error if a list it needs fails or the context is done, and then the Simulation is nil.
+//
+// In index mode, once synced, the simulation reads one snapshot of the index for its lifetime: the counts of its
+// pods' constraints are registered together and pinned when it opens, and constraints first seen later (Refresh) are
+// counted from the same snapshot, so concurrent events never change its answers.
 func (s *State) Simulate(ctx context.Context, in Input) (Simulation, error) {
+	sources, source := s.sources()
+	simulationsTotal.Inc(map[string]string{"source": source})
 	if newShadowSimulation != nil {
-		if sim, ok, err := newShadowSimulation(ctx, s, in); ok {
+		if sim, ok, err := newShadowSimulation(ctx, s, in, sources); ok {
 			return sim, err
 		}
 	}
-	sim, err := newSimulation(ctx, s.kubeClient, s.cluster, in, rand.Uint64()) //nolint:gosec // seeds tie-breaking, not security
+	sim, err := newSimulation(ctx, s.kubeClient, s.cluster, in, rand.Uint64(), sources) //nolint:gosec // seeds tie-breaking, not security
 	if err != nil {
 		return nil, err
 	}
 	return sim, nil
 }
 
-// newShadowSimulation, if set, returns a Simulation that compares the overlay engine with mainline's engine on every
-// call, and true, if the environment asks for it. It's only set in binaries built with the topologyshadow tag
-// (shadow.go), which production binaries never are.
-var newShadowSimulation func(ctx context.Context, s *State, in Input) (Simulation, bool, error)
+// sources returns where the next simulation counts existing pods from, and the simulations_total source label
+func (s *State) sources() (sourceFactory, string) {
+	switch {
+	case s.index == nil:
+		return listSources, sourceDisabled
+	case !s.Synced():
+		return listSources, sourceUnsynced
+	}
+	return func(_ client.Client, dicts domainDicts, _ sets.Set[types.UID], pods []*corev1.Pod) countSource {
+		return newIndexSource(s.index, dicts, pods)
+	}, sourceIndex
+}
+
+// newShadowSimulation, if set, returns a Simulation that compares the overlay engine (counting from sources) with
+// mainline's engine (listing) on every call, and true, if the environment asks for it. It's only set in binaries
+// built with the topologyshadow tag (shadow.go), which production binaries never are.
+var newShadowSimulation func(ctx context.Context, s *State, in Input, sources sourceFactory) (Simulation, bool, error)

@@ -37,8 +37,16 @@ const (
 	resultUnchanged = "unchanged"
 	resultIgnored   = "ignored"
 
+	lookupHit        = "hit"
+	lookupRegistered = "registered"
+	lookupScanned    = "scanned"
+
 	stateCounted = "counted"
 	stateIgnored = "ignored"
+
+	sourceDisabled = "disabled"
+	sourceUnsynced = "unsynced"
+	sourceIndex    = "index"
 )
 
 var (
@@ -55,9 +63,23 @@ var (
 		{Name: stateCounted, Help: "The pod is bound to a node and not terminal or terminating."},
 		{Name: stateIgnored, Help: "The pod is unscheduled, terminal or terminating."},
 	}}
+	lookupLabel = opmetrics.Label{Name: "result", Help: "How a simulation got the counts of a group of existing pods.", Values: []docs.Value{
+		{Name: lookupHit, Help: "The simulation's snapshot had them."},
+		{Name: lookupRegistered, Help: "They were registered after the simulation took its snapshot, from the same facts."},
+		{Name: lookupScanned, Help: "They were registered after the simulation took its snapshot and pod or node facts had changed since, so they were counted by scanning the snapshot's pods."},
+	}}
+	sourceLabel = opmetrics.Label{Name: "source", Help: "Where the simulation counted existing pods from.", Values: []docs.Value{
+		{Name: sourceDisabled, Help: "The pod list (feature gate TopologyState is off)."},
+		{Name: sourceUnsynced, Help: "The pod list, because the index hasn't received the initial pods and nodes yet."},
+		{Name: sourceIndex, Help: "The index's snapshot."},
+	}}
 )
 
 var (
+	simulationsTotal = opmetrics.NewPrometheusCounter(crmetrics.Registry, prometheus.CounterOpts{
+		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "simulations_total",
+		Help: "Number of topology simulations (one per scheduling simulation), by where they counted existing pods from.",
+	}, []opmetrics.Label{sourceLabel}, opmetrics.Alpha)
 	eventsTotal = opmetrics.NewPrometheusCounter(crmetrics.Registry, prometheus.CounterOpts{
 		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "events_total",
 		Help: "Number of pod and node events the topology index handled.",
@@ -83,6 +105,11 @@ var (
 		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "group_registrations_total",
 		Help: "Number of groups the topology index started maintaining counts for.",
 	}, []opmetrics.Label{}, opmetrics.Alpha)
+	scanDurationSeconds = opmetrics.NewPrometheusHistogram(crmetrics.Registry, prometheus.HistogramOpts{
+		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "group_scan_duration_seconds",
+		Help:    "Duration of counting a group of existing pods by scanning a simulation's snapshot (group_lookups_total{result=\"scanned\"}).",
+		Buckets: metrics.DurationBuckets(),
+	}, []opmetrics.Label{}, opmetrics.Alpha)
 	registrationDurationSeconds = opmetrics.NewPrometheusHistogram(crmetrics.Registry, prometheus.HistogramOpts{
 		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "group_registration_duration_seconds",
 		Help:    "Duration of registering a group in the topology index, which counts the pods of its namespaces.",
@@ -92,6 +119,10 @@ var (
 		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "group_evictions_total",
 		Help: "Number of groups the topology index stopped maintaining, because they weren't used for 10 minutes or the index had too many.",
 	}, []opmetrics.Label{}, opmetrics.Alpha)
+	lookupsTotal = opmetrics.NewPrometheusCounter(crmetrics.Registry, prometheus.CounterOpts{
+		Namespace: metrics.Namespace, Subsystem: subsystem, Name: "group_lookups_total",
+		Help: "Number of times a simulation read the counts of a group of existing pods from the topology index, by how it got them.",
+	}, []opmetrics.Label{lookupLabel}, opmetrics.Alpha)
 )
 
 // eventLabels are the label sets of events_total and event_duration_seconds, built once: events are frequent
