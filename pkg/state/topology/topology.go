@@ -33,8 +33,12 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"sync/atomic"
+	"time"
 
+	"github.com/awslabs/operatorpkg/option"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,17 +52,104 @@ import (
 // State is the topology of existing pods. One State is shared by every provisioning and disruption simulation in the
 // process. All methods are safe for concurrent use.
 type State struct {
-	// clock is unused while the State only lists; it is part of the constructor so that callers don't change when the
-	// State starts keeping counts between simulations.
 	clock      clock.Clock
 	kubeClient client.Client
 	cluster    *state.Cluster
+	// index is nil in list mode
+	index  *podIndex
+	synced atomic.Pointer[func() bool]
 }
 
-// NewState returns a State. kubeClient is the cached client the State lists pods, nodes and namespaces from. cluster
-// supplies the existing pods' required anti-affinity terms (Cluster.ForPodsWithAntiAffinity); it is only read.
-func NewState(clk clock.Clock, kubeClient client.Client, cluster *state.Cluster) *State {
-	return &State{clock: clk, kubeClient: kubeClient, cluster: cluster}
+// Options configure a State.
+type Options struct {
+	index bool
+	// groupTTL and maxGroups bound the index's groups (0 for the defaults); in-package tests set them
+	groupTTL  time.Duration
+	maxGroups int
+}
+
+// WithIndex makes the State keep an index of the existing pods' topology, fed by its write verbs, which simulations
+// read once it has synced (SetSynced) instead of listing pods. Off by default (feature gate TopologyState).
+func WithIndex(enabled bool) option.Function[Options] {
+	return func(o *Options) { o.index = enabled }
+}
+
+// NewState returns a State. kubeClient is the cached client the State lists pods, nodes and namespaces from, and
+// in index mode only namespaces once it has synced. cluster supplies the existing pods' required anti-affinity terms
+// (Cluster.ForPodsWithAntiAffinity); it is only read.
+func NewState(clk clock.Clock, kubeClient client.Client, cluster *state.Cluster, opts ...option.Function[Options]) *State {
+	o := option.Resolve(opts...)
+	s := &State{clock: clk, kubeClient: kubeClient, cluster: cluster}
+	if o.index {
+		ttl, maxGroups := o.groupTTL, o.maxGroups
+		if ttl == 0 {
+			ttl = defaultGroupTTL
+		}
+		if maxGroups == 0 {
+			maxGroups = defaultMaxGroups
+		}
+		s.index = newPodIndex(clk, ttl, maxGroups)
+	}
+	return s
+}
+
+// UpdatePod records the pod's namespace, labels, node and whether topology counts it (it's bound to a node and not
+// terminal or terminating). It's idempotent, and cheap for a pod whose resource version or recorded facts didn't
+// change. It does nothing in list mode.
+func (s *State) UpdatePod(pod *corev1.Pod) {
+	if s.index == nil {
+		return
+	}
+	if pod.UID == "" {
+		eventsTotal.Inc(eventLabels[kindPod][resultIgnored])
+		return
+	}
+	s.index.updatePod(pod)
+}
+
+// DeletePod forgets the pod. It does nothing in list mode.
+func (s *State) DeletePod(uid types.UID) {
+	if s.index != nil {
+		s.index.deletePod(uid)
+	}
+}
+
+// UpdateNode records the node's labels and taints, moving the counts of the pods bound to it if they changed. Pods
+// bound to a node the State doesn't know aren't counted, as a pod whose node a List can't find. It does nothing in
+// list mode.
+func (s *State) UpdateNode(node *corev1.Node) {
+	if s.index == nil {
+		return
+	}
+	if node.Name == "" {
+		eventsTotal.Inc(eventLabels[kindNode][resultIgnored])
+		return
+	}
+	s.index.updateNode(node)
+}
+
+// DeleteNode forgets the node. The pods bound to it stop counting until it's updated again. It does nothing in list
+// mode.
+func (s *State) DeleteNode(name string) {
+	if s.index != nil {
+		s.index.deleteNode(name)
+	}
+}
+
+// SetSynced sets how the State tells that its feed has delivered every pod and node (the informers' HasSynced). Until
+// synced returns true, simulations list pods as in list mode. Simulate calls synced once per simulation, without
+// holding any lock of the State.
+func (s *State) SetSynced(synced func() bool) {
+	s.synced.Store(&synced)
+}
+
+// Synced reports whether simulations read the index: the State indexes and its feed has synced.
+func (s *State) Synced() bool {
+	if s.index == nil {
+		return false
+	}
+	synced := s.synced.Load()
+	return synced != nil && *synced != nil && (*synced)()
 }
 
 // Input is what a simulation is over. Simulate and Simulation.Refresh read the pods' specs and never modify them.
