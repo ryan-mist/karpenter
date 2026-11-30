@@ -36,17 +36,32 @@ jobs:
       env:
         COVERALLS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: go tool -modfile=go.tools.mod goveralls -coverprofile=coverage.out -service=github
+  topology-shadow:
+    # The topology suites once more with -tags topologyshadow: every topology call is compared against mainline's
+    # engine (pkg/state/topology/shadow.go). One Kubernetes version is enough: the comparison doesn't depend on it.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+    - uses: ./.github/actions/install-deps
+      with:
+        k8sVersion: "1.36.x"
+    - run: make test-topology-shadow
   presubmit-result:
     # One check name that does not change when the k8s version matrix changes.
     # always() makes this job report failure instead of skipped when a leg fails or is cancelled.
     if: always()
-    needs: [presubmit]
+    needs: [presubmit, topology-shadow]
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
     - env:
         RESULT: ${{ needs.presubmit.result }}
+        SHADOW_RESULT: ${{ needs.topology-shadow.result }}
       run: |
-        echo "presubmit result: ${RESULT}"
+        echo "presubmit result: ${RESULT}, topology-shadow result: ${SHADOW_RESULT}"
         test "${RESULT}" = success
+        test "${SHADOW_RESULT}" = success

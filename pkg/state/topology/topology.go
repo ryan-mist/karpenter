@@ -24,13 +24,15 @@ limitations under the License.
 // simulation opens a Simulation with State.Simulate, places pods through it, and closes it. The scheduler never sees
 // counts, count keys or topology groups.
 //
-// The State currently counts existing pods by listing them from the kube client's cache each time a simulation needs a
-// new topology group, as the scheduler always has.
+// Each Simulation counts existing pods by listing them from the kube client's cache, once for each set of counts it
+// needs (count key), and overlays those counts with its own placements, which only it sees. Nothing is kept between
+// simulations.
 package topology
 
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -41,7 +43,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/scheduling"
-	"sigs.k8s.io/karpenter/pkg/state/topology/internal/engine"
 )
 
 // State is the topology of existing pods. One State is shared by every provisioning and disruption simulation in the
@@ -120,64 +121,19 @@ var errClosed = errors.New("topology simulation is closed")
 // Simulate opens a topology simulation for scheduling in.Pods onto in.StateNodes and onto new NodeClaims from
 // in.NodePools. It returns an error if a list it needs fails or the context is done, and then the Simulation is nil.
 func (s *State) Simulate(ctx context.Context, in Input) (Simulation, error) {
-	t, err := engine.NewTopology(ctx, s.kubeClient, s.cluster, in.StateNodes, in.NodePools, in.InstanceTypes, in.Pods, in.IgnorePreferences)
+	if newShadowSimulation != nil {
+		if sim, ok, err := newShadowSimulation(ctx, s, in); ok {
+			return sim, err
+		}
+	}
+	sim, err := newSimulation(ctx, s.kubeClient, s.cluster, in, rand.Uint64()) //nolint:gosec // seeds tie-breaking, not security
 	if err != nil {
 		return nil, err
 	}
-	// Every state node is a candidate host, so register its hostname as a domain. The scheduler used to do this as it
-	// wrapped each state node in an ExistingNode, right after building the topology.
-	for _, n := range in.StateNodes {
-		t.Register(corev1.LabelHostname, n.HostName())
-	}
-	return &simulation{topology: t}, nil
+	return sim, nil
 }
 
-// simulation is a Simulation over today's topology engine. closed is written only by Close, which never overlaps the
-// concurrent readers (see the Simulation contract), so it needs no lock.
-type simulation struct {
-	topology *engine.Topology
-	closed   bool
-}
-
-func (s *simulation) Refresh(ctx context.Context, pod *corev1.Pod) error {
-	if s.closed {
-		return nil
-	}
-	return s.topology.Update(ctx, pod)
-}
-
-func (s *simulation) Requirements(pod *corev1.Pod, podRequirements scheduling.Requirements, target Target) (scheduling.Requirements, error) {
-	if s.closed {
-		return nil, errClosed
-	}
-	if target.Planned {
-		return s.topology.AddRequirements(pod, target.Taints, podRequirements, target.Requirements, scheduling.AllowUndefinedWellKnownLabels)
-	}
-	return s.topology.AddRequirements(pod, target.Taints, podRequirements, target.Requirements)
-}
-
-func (s *simulation) Place(pod *corev1.Pod, target Target) {
-	if s.closed {
-		return
-	}
-	if target.Hostname != "" {
-		s.topology.Register(corev1.LabelHostname, target.Hostname)
-	}
-	if target.Planned {
-		s.topology.Record(pod, target.Taints, target.Requirements, scheduling.AllowUndefinedWellKnownLabels)
-		return
-	}
-	s.topology.Record(pod, target.Taints, target.Requirements)
-}
-
-func (s *simulation) ZoneConstraints(pod *corev1.Pod, podRequirements scheduling.Requirements) (sets.Set[string], bool) {
-	if s.closed {
-		return nil, true
-	}
-	return s.topology.GetTopologyZoneConstraints(pod, podRequirements)
-}
-
-// Close marks the simulation closed. It holds nothing to release yet: a simulation's counts are its own.
-func (s *simulation) Close() {
-	s.closed = true
-}
+// newShadowSimulation, if set, returns a Simulation that compares the overlay engine with mainline's engine on every
+// call, and true, if the environment asks for it. It's only set in binaries built with the topologyshadow tag
+// (shadow.go), which production binaries never are.
+var newShadowSimulation func(ctx context.Context, s *State, in Input) (Simulation, bool, error)
