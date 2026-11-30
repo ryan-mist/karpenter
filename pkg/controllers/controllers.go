@@ -120,7 +120,9 @@ func NewControllers(
 	o := option.Resolve(opts...)
 	deviceAllocationController := deviceallocation.NewController(kubeClient)
 	virtualPodCache := virtualpods.NewVirtualPodCache(kubeClient)
-	topologyState := topology.NewState(clock, kubeClient, cluster)
+	// One topology State for the process: provisioning, disruption and static provisioning all simulate through it.
+	topologyIndex := options.FromContext(ctx).FeatureGates.TopologyState
+	topologyState := topology.NewState(clock, kubeClient, cluster, topology.WithIndex(topologyIndex))
 	p := provisioning.NewProvisioner(kubeClient, recorder, cloudProvider, cluster, clock, deviceAllocationController, virtualPodCache, predictionStore, topologyState)
 	evictionQueue := terminator.NewQueue(clock, kubeClient, recorder)
 	driftBackoff := nodepoolbackoff.NewState(clock)
@@ -153,6 +155,10 @@ func NewControllers(
 		nodeclaimdisruption.NewController(clock, kubeClient, cloudProvider),
 		nodeclaimhydration.NewController(kubeClient, cloudProvider),
 		nodehydration.NewController(kubeClient, cloudProvider),
+	}
+
+	if topologyIndex {
+		controllers = append(controllers, informer.NewTopologyController(topologyState))
 	}
 
 	if !options.FromContext(ctx).IgnoreDRARequests {
