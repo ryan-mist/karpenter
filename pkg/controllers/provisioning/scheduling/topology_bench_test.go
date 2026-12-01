@@ -29,7 +29,6 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
-	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
 )
 
 func BenchmarkNewTopology(b *testing.B) {
@@ -52,7 +51,7 @@ func BenchmarkNewTopology(b *testing.B) {
 				itsByNP[pool.Name] = instanceTypes
 			}
 
-			ts := topologystate.NewState(clk, client, cl)
+			ts := benchTopologyState(ctx, clk, client, cl)
 
 			b.ReportAllocs()
 			b.ResetTimer()

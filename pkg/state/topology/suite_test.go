@@ -67,7 +67,8 @@ var _ = BeforeEach(func() {
 	}).Build()
 	clk := clock.NewFakeClock(time.Now())
 	cluster = state.NewCluster(clk, kubeClient, fake.NewCloudProvider())
-	ts = topology.NewState(clk, kubeClient, cluster)
+	// list mode, or index mode fed from kubeClient before every simulation (KARPENTER_TOPOLOGY_STATE=index)
+	ts = topologytest.NewState(ctx, clk, kubeClient, cluster)
 	nodePool = test.NodePool(v1.NodePool{Spec: v1.NodePoolSpec{Template: v1.NodeClaimTemplate{Spec: v1.NodeClaimTemplateSpec{
 		Requirements: []v1.NodeSelectorRequirementWithMinValues{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"a", "b", "c"}}},
 	}}}})

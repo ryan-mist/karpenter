@@ -67,10 +67,12 @@ type sparseDomains struct {
 }
 
 // existingCounts are the counts of existing pods for a countKey, by domainID of the simulation's dictionary for a
-// dense key and by name otherwise. They're read-only once built.
+// dense key and by name otherwise. They're read-only once built. For a sparse key, minus is subtracted from sparse:
+// sparse may be shared with other simulations (the index's snapshot), and minus holds the simulation's excluded pods.
 type existingCounts struct {
 	dense  []int32
 	sparse map[string]int32
+	minus  map[string]int32
 }
 
 // hostLog records the hostnames registered with a simulation, so that registering a hostname costs O(1) instead of a
@@ -131,6 +133,12 @@ func (t *topologyGroup) initSparse(base *existingCounts, seed, presence sets.Set
 	t.sparse = s
 	if base != nil {
 		s.base = base.sparse
+		for domain, n := range base.minus {
+			if s.delta == nil {
+				s.delta = map[string]int32{}
+			}
+			s.delta[domain] -= n
+		}
 	}
 	for domain := range seed {
 		s.insert(domain)
@@ -142,8 +150,8 @@ func (t *topologyGroup) initSparse(base *existingCounts, seed, presence sets.Set
 		s.insert(domain)
 	}
 	if base != nil {
-		for domain, count := range base.sparse {
-			if count > 0 {
+		for domain := range base.sparse {
+			if s.count(domain) > 0 {
 				s.nonzero++
 				s.insert(domain)
 			}

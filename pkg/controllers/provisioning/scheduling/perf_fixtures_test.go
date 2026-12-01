@@ -29,6 +29,7 @@ package scheduling_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -49,6 +50,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
+	"sigs.k8s.io/karpenter/pkg/state/topology/topologytest"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -73,6 +75,20 @@ type ScenarioFixture struct {
 	daemonSetPods []*corev1.Pod
 	recorder      events.Recorder
 	clk           clock.Clock
+}
+
+// benchTopologyState returns the topology State a benchmark simulates through: list mode, or, with
+// KARPENTER_TOPOLOGY_STATE=index, index mode loaded once from the client (the steady state an informer feed keeps), so
+// that the same benchmark names compare the two modes.
+func benchTopologyState(ctx context.Context, clk clock.Clock, c client.Client, cl *state.Cluster) *topologystate.State {
+	if os.Getenv("KARPENTER_TOPOLOGY_STATE") != "index" {
+		return topologystate.NewState(clk, c, cl)
+	}
+	ts := topologystate.NewState(clk, c, cl, topologystate.WithIndex(true))
+	if err := topologytest.Sync(ctx, c, ts); err != nil {
+		panic(err)
+	}
+	return ts
 }
 
 func benchCtx() context.Context {
@@ -187,7 +203,7 @@ func buildScenario(tb testing.TB, s Scenario) *ScenarioFixture {
 	}
 	stateNodes := benchStateNodes(s.Nodes, nodePools)
 	// The topology registers the state nodes' hostnames (NewExistingNode used to), so it is built over them.
-	topology, err := scheduling.NewTopology(ctx, topologystate.NewState(clk, c, cl), stateNodes, nodePools, itsByNP, makeDiversePods(s.Nodes*s.PodsPerNode))
+	topology, err := scheduling.NewTopology(ctx, benchTopologyState(ctx, clk, c, cl), stateNodes, nodePools, itsByNP, makeDiversePods(s.Nodes*s.PodsPerNode))
 	if err != nil {
 		tb.Fatalf("creating topology: %s", err)
 	}

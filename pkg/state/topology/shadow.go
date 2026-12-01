@@ -114,12 +114,12 @@ func init() {
 			ginkgo.Fail(fmt.Sprintf("topology shadow: %s ran %d specs with -tags topologyshadow but shadowed no simulation", r.SuitePath, ran))
 		}
 	})
-	newShadowSimulation = func(ctx context.Context, s *State, in Input) (Simulation, bool, error) {
+	newShadowSimulation = func(ctx context.Context, s *State, in Input, sources sourceFactory) (Simulation, bool, error) {
 		if mode == "off" {
 			return nil, false, nil
 		}
 		sim, err := newShadow(ctx, s.kubeClient, s.cluster, in, rand.Uint64(), //nolint:gosec // seeds tie-breaking, not security
-			shadowReporter(ctx, mode), mode == "1")
+			shadowReporter(ctx, mode), mode == "1", sources)
 		if err != nil {
 			return nil, true, err
 		}
@@ -162,14 +162,14 @@ type shadowSimulation struct {
 
 var _ Simulation = (*shadowSimulation)(nil)
 
-func newShadow(ctx context.Context, kube client.Client, clusterPods antiAffinityPods, in Input, seed uint64, report func(string), compareAll bool) (*shadowSimulation, error) {
+func newShadow(ctx context.Context, kube client.Client, clusterPods antiAffinityPods, in Input, seed uint64, report func(string), compareAll bool, sources sourceFactory) (*shadowSimulation, error) {
 	shadowed.Add(1)
 	sh := &shadowSimulation{report: report, compareAll: compareAll}
 	// both engines read the same pods, nodes and namespaces, and the existing pods' anti-affinities in the same order,
 	// so changes between their reads on a live cluster don't show up as differences
 	kubeClient := newSnapshotClient(kube)
 	cluster := newRecordedAntiAffinityPods(clusterPods)
-	overlay, overlayErr := newSimulation(ctx, kubeClient, cluster, in, seed)
+	overlay, overlayErr := newSimulation(ctx, kubeClient, cluster, in, seed, sources)
 	// the legacy engine's groups get their order hook when they're created
 	legacy, legacyErr := engine.NewTopology(ctx, kubeClient, cluster, in.StateNodes, in.NodePools, in.InstanceTypes, in.Pods, in.IgnorePreferences, sh.order)
 	sh.compareErrors("Simulate", overlayErr, legacyErr)

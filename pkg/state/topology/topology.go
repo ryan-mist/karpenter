@@ -24,17 +24,31 @@ limitations under the License.
 // simulation opens a Simulation with State.Simulate, places pods through it, and closes it. The scheduler never sees
 // counts, count keys or topology groups.
 //
-// Each Simulation counts existing pods by listing them from the kube client's cache, once for each set of counts it
-// needs (count key), and overlays those counts with its own placements, which only it sees. Nothing is kept between
-// simulations.
+// Each Simulation overlays the counts of existing pods with its own placements, which only it sees. Where the counts
+// come from is the State's choice, invisible to the scheduler:
+//   - list mode (the default, and while the index hasn't synced): each Simulation lists the pods from the kube
+//     client's cache, once for each set of counts it needs (count key). Nothing is kept between simulations.
+//   - index mode (WithIndex, feature gate TopologyState): the State keeps an index of pod and node facts, fed through
+//     UpdatePod, DeletePod, UpdateNode and DeleteNode by the informer feed (state/informer.NewTopologyController), and
+//     maintains the counts of every count key a simulation has used, incrementally, until it goes unused (GC). Each
+//     Simulation reads one immutable snapshot of the index, pinned when it opens. The index trails the informer cache
+//     by the event handlers' queue: for a few milliseconds a pod the cache already shows bound may not be counted yet
+//     (list mode reads the cache itself). The pods a simulation schedules are excluded in both modes.
+//
+// In both modes the existing pods' required anti-affinity terms are read from state.Cluster once per Simulation, and
+// namespace selectors are listed from the kube client.
 package topology
 
 import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"sync/atomic"
+	"time"
 
+	"github.com/awslabs/operatorpkg/option"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,17 +62,104 @@ import (
 // State is the topology of existing pods. One State is shared by every provisioning and disruption simulation in the
 // process. All methods are safe for concurrent use.
 type State struct {
-	// clock is unused while the State only lists; it is part of the constructor so that callers don't change when the
-	// State starts keeping counts between simulations.
 	clock      clock.Clock
 	kubeClient client.Client
 	cluster    *state.Cluster
+	// index is nil in list mode
+	index  *podIndex
+	synced atomic.Pointer[func() bool]
 }
 
-// NewState returns a State. kubeClient is the cached client the State lists pods, nodes and namespaces from. cluster
-// supplies the existing pods' required anti-affinity terms (Cluster.ForPodsWithAntiAffinity); it is only read.
-func NewState(clk clock.Clock, kubeClient client.Client, cluster *state.Cluster) *State {
-	return &State{clock: clk, kubeClient: kubeClient, cluster: cluster}
+// Options configure a State.
+type Options struct {
+	index bool
+	// groupTTL and maxGroups bound the index's groups (0 for the defaults); in-package tests set them
+	groupTTL  time.Duration
+	maxGroups int
+}
+
+// WithIndex makes the State keep an index of the existing pods' topology, fed by its write verbs, which simulations
+// read once it has synced (SetSynced) instead of listing pods. Off by default (feature gate TopologyState).
+func WithIndex(enabled bool) option.Function[Options] {
+	return func(o *Options) { o.index = enabled }
+}
+
+// NewState returns a State. kubeClient is the cached client the State lists pods, nodes and namespaces from, and
+// in index mode only namespaces once it has synced. cluster supplies the existing pods' required anti-affinity terms
+// (Cluster.ForPodsWithAntiAffinity); it is only read.
+func NewState(clk clock.Clock, kubeClient client.Client, cluster *state.Cluster, opts ...option.Function[Options]) *State {
+	o := option.Resolve(opts...)
+	s := &State{clock: clk, kubeClient: kubeClient, cluster: cluster}
+	if o.index {
+		ttl, maxGroups := o.groupTTL, o.maxGroups
+		if ttl == 0 {
+			ttl = defaultGroupTTL
+		}
+		if maxGroups == 0 {
+			maxGroups = defaultMaxGroups
+		}
+		s.index = newPodIndex(clk, ttl, maxGroups)
+	}
+	return s
+}
+
+// UpdatePod records the pod's namespace, labels, node and whether topology counts it (it's bound to a node and not
+// terminal or terminating). It's idempotent, and cheap for a pod whose resource version or recorded facts didn't
+// change. It does nothing in list mode.
+func (s *State) UpdatePod(pod *corev1.Pod) {
+	if s.index == nil {
+		return
+	}
+	if pod.UID == "" {
+		eventsTotal.Inc(eventLabels[kindPod][resultIgnored])
+		return
+	}
+	s.index.updatePod(pod)
+}
+
+// DeletePod forgets the pod. It does nothing in list mode.
+func (s *State) DeletePod(uid types.UID) {
+	if s.index != nil {
+		s.index.deletePod(uid)
+	}
+}
+
+// UpdateNode records the node's labels and taints, moving the counts of the pods bound to it if they changed. Pods
+// bound to a node the State doesn't know aren't counted, as a pod whose node a List can't find. It does nothing in
+// list mode.
+func (s *State) UpdateNode(node *corev1.Node) {
+	if s.index == nil {
+		return
+	}
+	if node.Name == "" {
+		eventsTotal.Inc(eventLabels[kindNode][resultIgnored])
+		return
+	}
+	s.index.updateNode(node)
+}
+
+// DeleteNode forgets the node. The pods bound to it stop counting until it's updated again. It does nothing in list
+// mode.
+func (s *State) DeleteNode(name string) {
+	if s.index != nil {
+		s.index.deleteNode(name)
+	}
+}
+
+// SetSynced sets how the State tells that its feed has delivered every pod and node (the informers' HasSynced). Until
+// synced returns true, simulations list pods as in list mode. Simulate calls synced once per simulation, without
+// holding any lock of the State.
+func (s *State) SetSynced(synced func() bool) {
+	s.synced.Store(&synced)
+}
+
+// Synced reports whether simulations read the index: the State indexes and its feed has synced.
+func (s *State) Synced() bool {
+	if s.index == nil {
+		return false
+	}
+	synced := s.synced.Load()
+	return synced != nil && *synced != nil && (*synced)()
 }
 
 // Input is what a simulation is over. Simulate and Simulation.Refresh read the pods' specs and never modify them.
@@ -120,20 +221,39 @@ var errClosed = errors.New("topology simulation is closed")
 
 // Simulate opens a topology simulation for scheduling in.Pods onto in.StateNodes and onto new NodeClaims from
 // in.NodePools. It returns an error if a list it needs fails or the context is done, and then the Simulation is nil.
+//
+// In index mode, once synced, the simulation reads one snapshot of the index for its lifetime: the counts of its
+// pods' constraints are registered together and pinned when it opens, and constraints first seen later (Refresh) are
+// counted from the same snapshot, so concurrent events never change its answers.
 func (s *State) Simulate(ctx context.Context, in Input) (Simulation, error) {
+	sources, source := s.sources()
+	simulationsTotal.Inc(map[string]string{"source": source})
 	if newShadowSimulation != nil {
-		if sim, ok, err := newShadowSimulation(ctx, s, in); ok {
+		if sim, ok, err := newShadowSimulation(ctx, s, in, sources); ok {
 			return sim, err
 		}
 	}
-	sim, err := newSimulation(ctx, s.kubeClient, s.cluster, in, rand.Uint64()) //nolint:gosec // seeds tie-breaking, not security
+	sim, err := newSimulation(ctx, s.kubeClient, s.cluster, in, rand.Uint64(), sources) //nolint:gosec // seeds tie-breaking, not security
 	if err != nil {
 		return nil, err
 	}
 	return sim, nil
 }
 
-// newShadowSimulation, if set, returns a Simulation that compares the overlay engine with mainline's engine on every
-// call, and true, if the environment asks for it. It's only set in binaries built with the topologyshadow tag
-// (shadow.go), which production binaries never are.
-var newShadowSimulation func(ctx context.Context, s *State, in Input) (Simulation, bool, error)
+// sources returns where the next simulation counts existing pods from, and the simulations_total source label
+func (s *State) sources() (sourceFactory, string) {
+	switch {
+	case s.index == nil:
+		return listSources, sourceDisabled
+	case !s.Synced():
+		return listSources, sourceUnsynced
+	}
+	return func(_ client.Client, dicts domainDicts, _ sets.Set[types.UID], pods []*corev1.Pod) countSource {
+		return newIndexSource(s.index, dicts, pods)
+	}, sourceIndex
+}
+
+// newShadowSimulation, if set, returns a Simulation that compares the overlay engine (counting from sources) with
+// mainline's engine (listing) on every call, and true, if the environment asks for it. It's only set in binaries
+// built with the topologyshadow tag (shadow.go), which production binaries never are.
+var newShadowSimulation func(ctx context.Context, s *State, in Input, sources sourceFactory) (Simulation, bool, error)
