@@ -40,6 +40,10 @@ Between two simulations only the candidate set changes. The NodePools, instance 
   10) on a healthy cluster, and 42 (p90 195) when candidates are blocked. Single-node consolidation averages 12–27 (p90
   up to 89).
 
+**Today** (orange: the per-simulation cost centers):
+
+![Today: scheduling topology rebuilt for every simulation](./images/topology-state/today.png)
+
 **Related issues:**
 - [#2972](https://github.com/kubernetes-sigs/karpenter/issues/2972): high CPU during consolidation at scale. A maintainer
   calls recomputing topology per consolidation candidate "particularly painful".
@@ -71,24 +75,9 @@ verbs. Everything else (groups, counts, the domain universe, hostname registrati
 `pkg/state/topology`. That package sits next to the other standalone stores in `pkg/state` (`cost`, `nodepoolhealth`,
 `prediction`, `virtualpods`).
 
-```mermaid
-flowchart LR
-  subgraph today["Today"]
-    P1[Provisioner.NewScheduler] -->|every simulation| T1["*Topology (rebuilt)"]
-    T1 -->|NodePools × instance types| U1[buildDomainGroups]
-    T1 -->|List + DeepCopy per group| C1[(informer cache)]
-    T1 -->|ForPodsWithAntiAffinity| S1[state.Cluster]
-    Solve1[Scheduler.Solve] --> T1
-  end
-  subgraph proposed["Proposed"]
-    NC[NewControllers] -->|NewState| TS["topology.State (one per process)"]
-    INF[informer.TopologyController] -->|UpdatePod / UpdateNode| TS
-    P2[Provisioner.NewScheduler] -->|"Simulate(Input)"| TS
-    TS -->|returns| SIM["topology.Simulation (one per Solve)"]
-    Solve2[Scheduler.Solve] -->|Refresh · Requirements · Place · ZoneConstraints · Close| SIM
-    TS -.->|read-only| S2[state.Cluster unchanged]
-  end
-```
+![Proposed: topology.State and topology.Simulation in pkg/state/topology](./images/topology-state/proposed.png)
+
+_Blue: new and staying. Grey: unchanged. Dashed amber: test-only. Purple: inputs and the informer cache._
 
 ### Proposed Spec
 
@@ -210,6 +199,15 @@ flowchart LR
   S3 --> S4["Stage 4 (later)<br/>Prepare · per-pass pin ·<br/>informer-fed inverse terms · GA"]
 ```
 
+What exists after each stage (green: new in that stage, amber: changed, faded: not yet):
+
+<table>
+<tr><td><b>Stage 0</b>: cheap wins on today's engine (tier-1 PRs, deep-copy skip, sims-per-pass metric)<br><img src="./images/topology-state/stage0.png" width="100%"></td>
+<td><b>Stage 1</b> (#120): the box, today's engine inside, list mode<br><img src="./images/topology-state/stage1.png" width="100%"></td></tr>
+<tr><td><b>Stage 2</b> (#121): overlay engine inside, old engine as a test oracle<br><img src="./images/topology-state/stage2.png" width="100%"></td>
+<td><b>Stage 3</b> (#122): index fed by the informer, behind the gate<br><img src="./images/topology-state/stage3.png" width="100%"></td></tr>
+</table>
+
 | stage | behavior change | how it's proven | result |
 |---|---|---|---|
 | 1 refactor (#120) | none | every call site mapped against main; suites identical; benchmarks identical allocs; KWOK 2 pairs within noise | identical |
@@ -235,6 +233,11 @@ pods per count key and more simulations per pass (larger clusters, blocked drift
 ## Alternatives Considered
 
 ### Alternative 1: index attached to `state.Cluster` (the earlier "r211" iteration)
+
+![r211: index attached to state.Cluster](./images/topology-state/r211.png)
+
+_Red: abstractions an independent review flagged. Dashed amber: production verification flags._
+
 An informer-fed index hung off `state.Cluster`, with inverse anti-affinity mirrored from `cluster.go` binding hooks, a
 shared leaf package (`CountSource`, `CountKey`, …), and production shadow and differential flags. It worked (KWOK: drift
 −44% CPU/sim, −58% alloc/sim), but:
