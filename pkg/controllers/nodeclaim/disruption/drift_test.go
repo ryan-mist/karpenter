@@ -97,6 +97,39 @@ var _ = Describe("Drift", func() {
 		Entry("should detect drift", true),
 		Entry("should ignore drift for NodeClaims not managed by this instance of Karpenter", false),
 	)
+	DescribeTable("should read the cloud provider drift status",
+		func(driftStatus cloudprovider.DriftStatus, expectedReason string) {
+			// The NodeClaim is already drifted, so a status that isn't drift must clear the condition.
+			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "Stale", "Stale")
+			cp.DriftStatuses[nodeClaim.Name] = driftStatus
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+			ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+
+			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			if expectedReason == "" {
+				Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
+				return
+			}
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(expectedReason))
+		},
+		Entry("RebootNode is drift", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "AMIDrift"}, "AMIDrift"),
+		Entry("ReplaceNode is drift", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, "AMIDrift"),
+		Entry("a reason without an action is drift", cloudprovider.DriftStatus{Reason: "AMIDrift"}, "AMIDrift"),
+		Entry("NoOp is not drift", cloudprovider.DriftStatus{Action: cloudprovider.NoOp, Reason: "AMIDrift"}, ""),
+		Entry("an action without a reason is not drift", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}, ""),
+		Entry("an unknown action is not drift", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, ""),
+	)
+	It("should keep the Drifted condition while the cloud provider can't answer", func() {
+		nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
+		cp.DriftStatusErrors[nodeClaim.Name] = errors.New("in-place operation is unresolved")
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+		_ = ExpectObjectReconcileFailed(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("AMIDrift"))
+	})
 	It("should detect stale instance type drift if the instance type label doesn't exist", func() {
 		delete(nodeClaim.Labels, corev1.LabelInstanceTypeStable)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)

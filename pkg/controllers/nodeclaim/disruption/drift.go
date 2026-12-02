@@ -112,6 +112,13 @@ func (d *Drift) isDrifted(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 	if err != nil {
 		return "", serrors.Wrap(fmt.Errorf("checking cloud provider drift, %w", err), "NodeClaim", klog.KObj(nodeClaim))
 	}
+	driftStatus, err = driftStatus.Normalize()
+	if err != nil {
+		// An invalid status is not drift. Returning the error would keep a stale Drifted condition, which disruption would
+		// then skip on every pass. The error is logged on every drift check until the provider fixes the status.
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim)).Error(err, "ignoring invalid cloud provider drift status")
+		return "", nil
+	}
 	if !driftStatus.Drifted() {
 		return "", nil
 	}

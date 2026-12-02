@@ -165,8 +165,9 @@ var coreDriftReasons = sets.New(
 
 // resolveDriftStatus returns how to resolve the candidate's drift, and false when the candidate should be skipped this
 // pass. The Drifted condition can lag, so for provider-detected drift the provider is asked again at commit time:
-// an error (for example an in-place operation that is still unresolved) or a NoOp skips the candidate, and the drift
-// subcontroller clears a stale condition. Drift that core detected itself is replaced without asking the provider.
+// an error (for example an in-place operation that is still unresolved), a NoOp or an invalid status skips the
+// candidate, and the drift subcontroller clears a stale condition. Drift that core detected itself is replaced without
+// asking the provider.
 func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
 	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
 	if coreDriftReasons.Has(reason) {
@@ -177,16 +178,12 @@ func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudPr
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, failed getting drift status, %s", err))
 		return cloudprovider.DriftStatus{}, false
 	}
-	switch driftStatus.Action {
-	case cloudprovider.ReplaceNode, cloudprovider.RebootNode:
-		return driftStatus, true
-	case cloudprovider.NoOp, "":
-		return cloudprovider.DriftStatus{}, false
-	default:
-		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim), "action", driftStatus.Action).Error(
-			fmt.Errorf("unsupported drift action %q", driftStatus.Action), "skipping drift candidate")
+	driftStatus, err = driftStatus.Normalize()
+	if err != nil {
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).Error(err, "skipping drift candidate, invalid drift status")
 		return cloudprovider.DriftStatus{}, false
 	}
+	return driftStatus, driftStatus.Drifted()
 }
 
 // rebootCommand records a committed reboot. The reboot controller already owns it, so the queue only records it.
