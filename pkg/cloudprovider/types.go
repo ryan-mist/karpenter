@@ -76,18 +76,40 @@ const (
 // DriftStatus is a CloudProvider's answer to whether, why and how a NodeClaim drifted.
 type DriftStatus struct {
 	// Action is NoOp when the NodeClaim has not drifted, ReplaceNode to replace it, or RebootNode when the provider
-	// resolves the drift in place through the reboot lifecycle.
+	// resolves the drift in place through the reboot lifecycle. An empty Action with a Reason means ReplaceNode.
 	Action DisruptionAction
-	// Reason is written as the Drifted condition reason. It is empty only when Action is NoOp.
+	// Reason is written as the Drifted condition reason. It is required for RebootNode and ReplaceNode.
 	Reason DriftReason
 }
 
 // NotDrifted is the DriftStatus for a NodeClaim that has not drifted.
 var NotDrifted = DriftStatus{Action: NoOp}
 
-// Drifted returns whether the status reports drift.
+// Normalize returns the status core acts on. NoOp, or no Action and no Reason, is NotDrifted. A Reason without an
+// Action is ReplaceNode, so a provider that only reports why a NodeClaim drifted gets it replaced. RebootNode or
+// ReplaceNode without a Reason is an error, and so is any other Action.
+func (s DriftStatus) Normalize() (DriftStatus, error) {
+	switch s.Action {
+	case NoOp:
+		return NotDrifted, nil
+	case "":
+		if s.Reason == "" {
+			return NotDrifted, nil
+		}
+		return DriftStatus{Action: ReplaceNode, Reason: s.Reason}, nil
+	case RebootNode, ReplaceNode:
+		if s.Reason == "" {
+			return DriftStatus{}, fmt.Errorf("drift action %q has no reason", s.Action)
+		}
+		return s, nil
+	default:
+		return DriftStatus{}, fmt.Errorf("unsupported drift action %q", s.Action)
+	}
+}
+
+// Drifted returns whether a normalized status reports drift.
 func (s DriftStatus) Drifted() bool {
-	return s.Action != "" && s.Action != NoOp
+	return s.Action == RebootNode || s.Action == ReplaceNode
 }
 
 // IsMoreDisruptiveThan returns whether the action is more disruptive than another action.
@@ -155,6 +177,8 @@ type CloudProvider interface {
 	// and how core should resolve it. Providers that do not support in-place remediation never return RebootNode.
 	// A provider must return an error, not NoOp, while an in-place operation it started for the NodeClaim is
 	// unresolved, and must return ReplaceNode once that operation has failed toward the current target.
+	// Core reads the status through DriftStatus.Normalize. A status it rejects is logged as an error and treated as not
+	// drifted, so a NodeClaim is never left Drifted without core being able to act on it.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.
 	// operationID identifies a logical reboot operation; providers with native idempotency should
