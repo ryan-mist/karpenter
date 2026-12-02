@@ -18,6 +18,7 @@ package node
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -73,7 +74,7 @@ var (
 
 // Initialize metrics at runtime to ensure cloud provider's well-known labels are properly
 // injected, preventing race conditions in dependency ordering during label injection for global variable. .
-func initializeMetrics() {
+func initializeMetrics(wellKnownLabels map[string]string) {
 	Allocatable = opmetrics.NewPrometheusGauge(
 		crmetrics.Registry,
 		prometheus.GaugeOpts{
@@ -82,7 +83,7 @@ func initializeMetrics() {
 			Name:      "allocatable",
 			Help:      "Node allocatable are the resources allocatable by nodes.",
 		},
-		nodeLabelNamesWithResourceType(),
+		nodeLabelNamesWithResourceType(wellKnownLabels),
 		opmetrics.Beta,
 	)
 	TotalPodRequests = opmetrics.NewPrometheusGauge(
@@ -93,7 +94,7 @@ func initializeMetrics() {
 			Name:      "total_pod_requests",
 			Help:      "Node total pod requests are the resources requested by pods bound to nodes, including the DaemonSet pods.",
 		},
-		nodeLabelNamesWithResourceType(),
+		nodeLabelNamesWithResourceType(wellKnownLabels),
 		opmetrics.Beta,
 	)
 	TotalPodLimits = opmetrics.NewPrometheusGauge(
@@ -104,7 +105,7 @@ func initializeMetrics() {
 			Name:      "total_pod_limits",
 			Help:      "Node total pod limits are the resources specified by pod limits, including the DaemonSet pods.",
 		},
-		nodeLabelNamesWithResourceType(),
+		nodeLabelNamesWithResourceType(wellKnownLabels),
 		opmetrics.Beta,
 	)
 	TotalDaemonRequests = opmetrics.NewPrometheusGauge(
@@ -115,7 +116,7 @@ func initializeMetrics() {
 			Name:      "total_daemon_requests",
 			Help:      "Node total daemon requests are the resource requested by DaemonSet pods bound to nodes.",
 		},
-		nodeLabelNamesWithResourceType(),
+		nodeLabelNamesWithResourceType(wellKnownLabels),
 		opmetrics.Beta,
 	)
 	TotalDaemonLimits = opmetrics.NewPrometheusGauge(
@@ -126,7 +127,7 @@ func initializeMetrics() {
 			Name:      "total_daemon_limits",
 			Help:      "Node total daemon limits are the resources specified by DaemonSet pod limits.",
 		},
-		nodeLabelNamesWithResourceType(),
+		nodeLabelNamesWithResourceType(wellKnownLabels),
 		opmetrics.Beta,
 	)
 	SystemOverhead = opmetrics.NewPrometheusGauge(
@@ -137,7 +138,7 @@ func initializeMetrics() {
 			Name:      "system_overhead",
 			Help:      "Node system daemon overhead are the resources reserved for system overhead, the difference between the node's capacity and allocatable values are reported by the status.",
 		},
-		nodeLabelNamesWithResourceType(),
+		nodeLabelNamesWithResourceType(wellKnownLabels),
 		opmetrics.Beta,
 	)
 	Lifetime = opmetrics.NewPrometheusGauge(
@@ -148,7 +149,7 @@ func initializeMetrics() {
 			Name:      "current_lifetime_seconds",
 			Help:      "Node age in seconds",
 		},
-		nodeLabelNames(),
+		nodeLabelNames(wellKnownLabels),
 		opmetrics.Alpha,
 	)
 	ClusterUtilization = opmetrics.NewPrometheusGauge(
@@ -164,19 +165,19 @@ func initializeMetrics() {
 	)
 }
 
-func nodeLabelNamesWithResourceType() []opmetrics.Label {
+func nodeLabelNamesWithResourceType(wellKnownLabels map[string]string) []opmetrics.Label {
 	return append(
-		nodeLabelNames(),
+		nodeLabelNames(wellKnownLabels),
 		metrics.ResourceType,
 	)
 }
 
-func nodeLabelNames() []opmetrics.Label {
+func nodeLabelNames(wellKnownLabels map[string]string) []opmetrics.Label {
 	return append(
 		// WellKnownLabels includes the nodepool label, so we don't need to add it as its own item here.
 		// If we do, prometheus will panic since there would be duplicate labels.
 		// The well-known labels are self-describing, so they are wrapped without help text.
-		lo.Map(sets.New(lo.Values(getWellKnownLabels())...).UnsortedList(), func(l string, _ int) opmetrics.Label {
+		lo.Map(sets.New(lo.Values(wellKnownLabels)...).UnsortedList(), func(l string, _ int) opmetrics.Label {
 			return opmetrics.Label{Name: l}
 		}),
 		nodeNameLabel,
@@ -187,11 +188,15 @@ func nodeLabelNames() []opmetrics.Label {
 
 type Controller struct {
 	cluster *state.Cluster
+	// wellKnownLabels maps each well-known node label key to its metric label name. It is computed once, together with
+	// the metrics' label names, since the gauges can't accept a different label set after they are registered.
+	wellKnownLabels map[string]string
 }
 
 func NewController(cluster *state.Cluster) *Controller {
-	initializeMetrics()
-	return &Controller{cluster: cluster}
+	wellKnownLabels := getWellKnownLabels()
+	initializeMetrics(wellKnownLabels)
+	return &Controller{cluster: cluster, wellKnownLabels: wellKnownLabels}
 }
 
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
@@ -207,7 +212,7 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		Allocatable: nil, TotalPodRequests: nil, TotalPodLimits: nil, TotalDaemonRequests: nil, TotalDaemonLimits: nil, SystemOverhead: nil, Lifetime: nil,
 	}
 	for _, n := range nodes {
-		for gauge, s := range buildMetrics(n) {
+		for gauge, s := range buildMetrics(n, c.wellKnownLabels) {
 			series[gauge] = append(series[gauge], s...)
 		}
 	}
@@ -267,9 +272,11 @@ func buildClusterUtilization(nodes state.StateNodes) map[string]float64 {
 }
 
 // buildMetrics returns the series of each node gauge for n.
-func buildMetrics(n *state.StateNode) map[opmetrics.GaugeMetric][]opmetrics.Sample {
+func buildMetrics(n *state.StateNode, wellKnownLabels map[string]string) map[opmetrics.GaugeMetric][]opmetrics.Sample {
+	// Every series of a node shares the same node labels, so build them once and derive the per-resource labels
+	nodeLabels := getNodeLabels(n, wellKnownLabels)
 	res := map[opmetrics.GaugeMetric][]opmetrics.Sample{
-		Lifetime: {{Value: time.Since(n.Node.GetCreationTimestamp().Time).Seconds(), Labels: getNodeLabels(n)}},
+		Lifetime: {{Value: time.Since(n.Node.GetCreationTimestamp().Time).Seconds(), Labels: nodeLabels}},
 	}
 	for gaugeMetric, resourceList := range map[opmetrics.GaugeMetric]corev1.ResourceList{
 		SystemOverhead:      resources.Subtract(n.Node.Status.Capacity, n.Node.Status.Allocatable),
@@ -282,28 +289,30 @@ func buildMetrics(n *state.StateNode) map[opmetrics.GaugeMetric][]opmetrics.Samp
 		res[gaugeMetric] = lo.MapToSlice(resourceList, func(resourceName corev1.ResourceName, quantity resource.Quantity) opmetrics.Sample {
 			return opmetrics.Sample{
 				Value:  lo.Ternary(resourceName == corev1.ResourceCPU, float64(quantity.MilliValue())/float64(1000), float64(quantity.Value())),
-				Labels: getNodeLabelsWithResourceType(n, resourceNameToString(resourceName)),
+				Labels: withResourceType(nodeLabels, resourceNameToString(resourceName)),
 			}
 		})
 	}
 	return res
 }
 
-func getNodeLabelsWithResourceType(n *state.StateNode, resourceTypeName string) prometheus.Labels {
-	metricLabels := getNodeLabels(n)
+// withResourceType returns a copy of the node labels with the resource type label added
+func withResourceType(nodeLabels prometheus.Labels, resourceTypeName string) prometheus.Labels {
+	metricLabels := make(prometheus.Labels, len(nodeLabels)+1)
+	maps.Copy(metricLabels, nodeLabels)
 	metricLabels[metrics.ResourceTypeLabel] = resourceTypeName
 	return metricLabels
 }
 
-func getNodeLabels(n *state.StateNode) prometheus.Labels {
+func getNodeLabels(n *state.StateNode, wellKnownLabels map[string]string) prometheus.Labels {
 	node := n.Node
-	metricLabels := map[string]string{}
+	metricLabels := make(prometheus.Labels, len(wellKnownLabels)+3)
 	metricLabels[nodeName] = node.Name
 	metricLabels[nodePhase] = string(node.Status.Phase)
 	metricLabels[managed] = strconv.FormatBool(n.Managed())
 
 	// Populate well known labels
-	for wellKnownLabel, label := range getWellKnownLabels() {
+	for wellKnownLabel, label := range wellKnownLabels {
 		metricLabels[label] = node.Labels[wellKnownLabel]
 	}
 	return metricLabels
