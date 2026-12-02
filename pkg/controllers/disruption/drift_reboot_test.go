@@ -17,6 +17,7 @@ limitations under the License.
 package disruption_test
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -88,6 +89,51 @@ func applyAndInitialize(nodePool *v1.NodePool, nodeClaims []*v1.NodeClaim, nodes
 		ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
 	}
 	ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+}
+
+// failingRebootClient fails the first status patch it sees, which is the one committing the first reboot.
+type failingRebootClient struct {
+	client.Client
+	failed *bool
+}
+
+func newFailingRebootClient() failingRebootClient {
+	return failingRebootClient{Client: env.Client, failed: new(bool)}
+}
+
+func (c failingRebootClient) Status() client.SubResourceWriter {
+	return failingRebootStatusWriter{SubResourceWriter: c.Client.Status(), failed: c.failed}
+}
+
+type failingRebootStatusWriter struct {
+	client.SubResourceWriter
+	failed *bool
+}
+
+func (w failingRebootStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if !*w.failed {
+		*w.failed = true
+		return fmt.Errorf("injected status patch failure")
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+// computeCommands runs the method directly, so its error is visible.
+func computeCommands(method disruption.Method) ([]disruption.Command, error) {
+	GinkgoHelper()
+	budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, method.Reason())
+	Expect(err).ToNot(HaveOccurred())
+	candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, method.ShouldDisrupt, method.Class(), queue)
+	Expect(err).ToNot(HaveOccurred())
+	return method.ComputeCommands(ctx, budgets, candidates...)
+}
+
+// driftedEarlier moves the NodeClaim's Drifted transition an hour back, so Drift evaluates it first.
+func driftedEarlier(nodeClaim *v1.NodeClaim) {
+	GinkgoHelper()
+	Expect(nodeClaim.StatusConditions().Clear(v1.ConditionTypeDrifted)).To(Succeed())
+	nodeClaim.StatusConditions(status.WithClock(clocktesting.NewFakeClock(env.Clock.Now().Add(-time.Hour)))).SetTrueWithReason(
+		v1.ConditionTypeDrifted, string(amiDrift), string(amiDrift))
 }
 
 var _ = Describe("Drift In-Place Reboot", func() {
@@ -292,9 +338,12 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		Expect(nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).ToNot(BeNil())
 		Expect(nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason).Reason).To(Equal(string(v1.DisruptionReasonDrifted)))
 	})
-	It("should not commit a reboot for a NodeClaim that is already rebooting in the API server", func() {
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
-		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+	It("should not commit a reboot for a NodeClaim that is already rebooting in the API server, and reboot the next one", func() {
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
+		driftedEarlier(nodeClaims[0])
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
+		}
 		applyAndInitialize(nodePool, nodeClaims, nodes)
 		// Cluster state lags: the API server already has a reboot that the state NodeClaim doesn't show yet.
 		nc := ExpectExists(ctx, env.Client, nodeClaims[0])
@@ -306,7 +355,47 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		nc = ExpectExists(ctx, env.Client, nodeClaims[0])
 		Expect(nc.StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonIssued))
 		Expect(nc.StatusConditions().Get(v1.ConditionTypeRebooting).Message).To(Equal("rebooting for another reason"))
+		Expect(ExpectExists(ctx, env.Client, nodeClaims[1]).StatusConditions().Get(v1.ConditionTypeRebooting).Reason).To(Equal(v1.RebootReasonRequested))
 		Expect(queue.GetCommands()).To(BeEmpty())
+	})
+	It("should return the error when committing a reboot fails", func() {
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		drift := disruption.NewDrift(newFailingRebootClient(), cluster, prov, cloudProvider, recorder, env.Clock, nil)
+
+		cmds, err := computeCommands(drift)
+
+		Expect(err).To(MatchError(ContainSubstring("injected status patch failure")))
+		Expect(cmds).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
+	})
+	It("should neither ask the provider nor reboot when the Drifted budget is 0", func() {
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonDrifted}}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
+		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
+	})
+	It("should neither ask the provider nor reboot a node with blocking pods when the NodeClaim has no TGP", func() {
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
+		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+		pod := test.Pod(test.PodOptions{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{v1.DoNotDisruptAnnotationKey: "true"}}})
+		ExpectApplied(ctx, env.Client, pod)
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		ExpectManualBinding(ctx, env.Client, pod, nodes[0])
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
 	})
 })
 
@@ -451,5 +540,47 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 
 		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[2].Name))
 		Expect(queue.GetCommands()).To(BeEmpty())
+	})
+	It("should spend on replacements only the budget reboots leave", func() {
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
+		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+		for _, nc := range nodeClaims[1:] {
+			cloudProvider.DriftStatuses[nc.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		// Two disruptions in total, whatever the candidate order.
+		Expect(len(rebootingNodeClaims()) + len(queue.GetCommands())).To(Equal(2))
+	})
+	It("should skip a candidate whose reboot commit fails and still reboot the others", func() {
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		staticDrift := disruption.NewStaticDrift(newFailingRebootClient(), cluster, prov, cloudProvider, recorder, env.Clock, nil)
+
+		cmds, err := computeCommands(staticDrift)
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(cmds).To(HaveLen(2))
+		Expect(lo.EveryBy(cmds, func(cmd disruption.Command) bool { return cmd.Reboot })).To(BeTrue())
+		Expect(rebootingNodeClaims()).To(HaveLen(2))
+	})
+	It("should neither ask the provider nor reboot when the Drifted budget is 0", func() {
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonDrifted}}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
 	})
 })
