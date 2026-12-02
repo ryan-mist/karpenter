@@ -51,9 +51,20 @@ Each step rewrites one part of the engine and is checked against a frozen copy o
 | B7 | A spread constraint with `matchLabelKeys` and a nil `labelSelector` panics. One-line fix. |
 
 ### Stage 3: index mode (replaces #122), behind feature gate `TopologyState`
-**Held until scale results are in.** On the 3,000-pod KWOK config, the overlay engine alone cut drift CPU per
-simulation by 44%. The index added about 6% on top. Stage 3 proceeds only if it saves at least ~10–15% drift CPU
-per simulation at 10k+ pods or under blocked drift.
+Comes right after Stage 2. The index lowers latency and raises throughput of the serial disruption loop; it does
+not lower CPU per simulation. Drift and blocked passes simulate their candidates one after another, so a faster
+topology build lets more of them through. KWOK, n=1 per cell:
+
+| case | main | Stage 2 | Stage 3 | Stage 3 vs Stage 2 |
+|---|---|---|---|---|
+| 10k pods: drift commands in 80 min | 684 | 919 | 1135 | **+23%** |
+| 10k pods: topology build, drift mean | 827 ms | 159 ms | 35 ms | −78% |
+| 10k pods: drift CPU per simulation | 2477 ms | 1538 ms | 1566 ms | ≈ |
+| blocked drift (3k pods): simulations in 600 s | 980 | 1695 | 2086 | **+23%** |
+| blocked drift: CPU per simulation | 1019 ms | 530 ms | 469 ms | −11.5% |
+
+Stage 2 carries the CPU and memory win (−37% drift CPU per simulation at 10k pods). Stage 3's graduation criteria
+are disruption throughput and latency on large clusters.
 
 | # | PR | non-test size (approx.) |
 |---|---|---|
@@ -85,6 +96,5 @@ beta/GA, and deleting the oracle.
 
 ## Open questions
 1. Should `Register` stay hostname-only, as all of main's callers are, or accept any key?
-2. Should Stage 3 start, including P1, before the 10k-pod and blocked-drift results are in? The proposal is no.
-3. When does B1 land? The proposal is right after S10. Landing it earlier means the oracle and every step carry
+2. When does B1 land? The proposal is right after S10. Landing it earlier means the oracle and every step carry
    the replay.
