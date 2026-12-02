@@ -576,7 +576,7 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 				ExpectStateNodePoolCount(cluster, nodePool.Name, 2, 2, 0)
 
 			})
-			DescribeTable("should not pick rebooting nodes for scale-down",
+			DescribeTable("should pick a drained rebooting node for scale-down",
 				func(markRebooting func(*v1.NodeClaim, *corev1.Node)) {
 					nodePool := test.StaticNodePool()
 					nodePool.Spec.Replicas = new(int64(2))
@@ -597,7 +597,7 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 						},
 					})
 					ExpectApplied(ctx, env.Client, nodePool)
-					// Nodes 1 and 2 carry workload, so the drained rebooting node 0 would otherwise be picked first.
+					// Nodes 1 and 2 carry workload, so the drained rebooting node 0 is the cheapest to remove.
 					for i := range 3 {
 						ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
 						if i > 0 {
@@ -612,11 +612,11 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 
 					ExpectObjectReconciled(ctx, env.Client, controller, nodePool)
 
-					// One workload node is scaled down instead; the rebooting node is kept.
+					// The rebooting node has no workload left, so it goes instead of a workload node.
 					remainingNodeClaims := &v1.NodeClaimList{}
 					Expect(env.Client.List(ctx, remainingNodeClaims)).To(Succeed())
 					Expect(remainingNodeClaims.Items).To(HaveLen(2))
-					Expect(ExpectExists(ctx, env.Client, nodeClaims[0]).DeletionTimestamp.IsZero()).To(BeTrue())
+					Expect(lo.Map(remainingNodeClaims.Items, func(nc v1.NodeClaim, _ int) string { return nc.Name })).ToNot(ContainElement(nodeClaims[0].Name))
 				},
 				Entry("while the reboot is in progress", func(nc *v1.NodeClaim, _ *corev1.Node) {
 					nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, "rebooting")
