@@ -199,6 +199,10 @@ type InstanceType struct {
 	allocatableOfferings   []AllocatableOfferings
 	capacityOverlayApplied bool
 
+	// transientOnce lazily computes transientAllocatableOfferings.
+	transientOnce                 sync.Once
+	transientAllocatableOfferings []AllocatableOfferings
+
 	dynamicResourcesOnce      sync.Once
 	allDynamicResources       []*DynamicResources
 	availableDynamicResources []*DynamicResources
@@ -298,12 +302,33 @@ func (i *InstanceType) precompute() {
 		return
 	}
 
-	i.allocatableOfferings = i.groupOfferingsByOverride()
+	i.allocatableOfferings = i.groupOfferingsByOverride(func(o *Offering) bool { return o.Available })
 }
 
-// groupOfferingsByOverride groups available offerings by their (CapacityOverride, OverheadOverride) tuple,
+// isTransientOffering reports whether o could launch but is only temporarily unavailable (e.g. insufficient capacity).
+func (i *InstanceType) isTransientOffering(o *Offering) bool {
+	return !o.Available && o.Compatible && o.CapacityType() != v1.CapacityTypeReserved &&
+		i.Requirements.Get(corev1.LabelTopologyZone).Has(o.Zone())
+}
+
+func (i *InstanceType) precomputeTransient() {
+	if !lo.ContainsBy(i.Offerings, i.isTransientOffering) {
+		return
+	}
+	i.transientAllocatableOfferings = lo.Filter(i.groupOfferingsByOverride(i.isTransientOffering), func(g AllocatableOfferings, _ int) bool {
+		return len(g.Offerings) != 0
+	})
+}
+
+// TransientAllocatableOfferingsList is AllocatableOfferingsList for the temporarily unavailable offerings, without empty groups.
+func (i *InstanceType) TransientAllocatableOfferingsList() []AllocatableOfferings {
+	i.transientOnce.Do(i.precomputeTransient)
+	return i.transientAllocatableOfferings
+}
+
+// groupOfferingsByOverride groups the included offerings by their (CapacityOverride, OverheadOverride) tuple,
 // computing an allocatable for each group. The first group is always the base (no overrides).
-func (i *InstanceType) groupOfferingsByOverride() []AllocatableOfferings {
+func (i *InstanceType) groupOfferingsByOverride(include func(*Offering) bool) []AllocatableOfferings {
 	type overrideKey struct {
 		capacity string
 		overhead string
@@ -314,7 +339,7 @@ func (i *InstanceType) groupOfferingsByOverride() []AllocatableOfferings {
 	order := []overrideKey{baseKey}
 
 	for _, o := range i.Offerings {
-		if !o.Available {
+		if !include(o) {
 			continue
 		}
 		if len(o.CapacityOverride) == 0 && o.OverheadOverride == nil {

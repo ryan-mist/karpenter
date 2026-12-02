@@ -63,6 +63,8 @@ type NodeClaim struct {
 	// creditReservationCapacity models slots a disruption candidate will free on termination: a reservation with a
 	// positive credit here is classified as reservable even if its offering's static ReservationCapacity is 0.
 	creditReservationCapacity map[string]int // reservationID -> credit count
+	// trackTransientCapacity enables evaluating transient instance types and offerings (see TrackTransientCapacity).
+	trackTransientCapacity bool
 }
 
 // ReservedOfferingError indicates a NodeClaim couldn't be created or a pod couldn't be added to an exxisting NodeClaim
@@ -94,6 +96,8 @@ func NewNodeClaim(
 	reservationManager *ReservationManager,
 	reservedOfferingMode ReservedOfferingMode,
 	creditReservationCapacity map[string]int,
+	transientInstanceTypes []*cloudprovider.InstanceType,
+	trackTransientCapacity bool,
 ) *NodeClaim {
 	hostname := fmt.Sprintf("hostname-placeholder-%04d", nodeID.Add(1))
 	template := *nodeClaimTemplate
@@ -101,6 +105,7 @@ func NewNodeClaim(
 	template.Requirements.Add(nodeClaimTemplate.Requirements.Values()...)
 	template.Requirements.Add(scheduling.NewRequirement(corev1.LabelHostname, corev1.NodeSelectorOpIn, hostname))
 	template.InstanceTypeOptions = instanceTypes
+	template.transientInstanceTypeOptions = transientInstanceTypes
 	template.Spec.Resources.Requests = corev1.ResourceList{}
 	// Deep copy host port usage so each NodeClaim can independently track port usage
 	groupsForNodeClaim := make([]DaemonOverheadGroup, len(daemonOverheadGroups))
@@ -122,6 +127,7 @@ func NewNodeClaim(
 		reservationManager:        reservationManager,
 		reservedOfferingMode:      reservedOfferingMode,
 		creditReservationCapacity: creditReservationCapacity,
+		trackTransientCapacity:    trackTransientCapacity,
 	}
 }
 
@@ -136,11 +142,17 @@ func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodDat
 	// Filter out instance types which can't support the pod's volumes in addition to those of pods already
 	// scheduled to this NodeClaim
 	instanceTypes := n.InstanceTypeOptions
+	transientInstanceTypes := n.transientInstanceTypeOptions
+	var volumeErr error
 	if len(volumes) != 0 {
 		prospectiveVolumes := n.volumes.Union(volumes)
 		instanceTypes = filterInstanceTypesByVolumeAttachmentLimits(instanceTypes, prospectiveVolumes)
+		transientInstanceTypes = filterInstanceTypesByVolumeAttachmentLimits(transientInstanceTypes, prospectiveVolumes)
 		if len(instanceTypes) == 0 {
-			return nil, nil, nil, nil, volumeAttachmentLimitError(n.InstanceTypeOptions, prospectiveVolumes)
+			volumeErr = volumeAttachmentLimitError(n.InstanceTypeOptions, prospectiveVolumes)
+			if len(transientInstanceTypes) == 0 {
+				return nil, nil, nil, nil, volumeErr
+			}
 		}
 	}
 
@@ -163,20 +175,28 @@ func (n *NodeClaim) CanAdd(ctx context.Context, pod *corev1.Pod, podData *PodDat
 	// Try each volume topology alternative. We need to iterate here because the selected
 	// volume topology constraints affect downstream topology checks (e.g., pod anti-affinity).
 	var lastErr error
+	wouldFit := false
 	for _, volReqs := range volumeAlternatives {
-		reqs, its, ofs, result, err := n.tryVolumeAlternative(ctx, pod, podData, instanceTypes, baseRequirements, volReqs, relaxMinValues, allocator)
+		reqs, its, ofs, result, err := n.tryVolumeAlternative(ctx, pod, podData, instanceTypes, transientInstanceTypes, baseRequirements, volReqs, relaxMinValues, allocator)
 		if err != nil {
 			lastErr = err
+			wouldFit = wouldFit || wouldFitIfAvailable(err)
 			continue
 		}
 		return reqs, its, ofs, result, nil
+	}
+	if volumeErr != nil {
+		lastErr = volumeErr
+	}
+	if wouldFit && !wouldFitIfAvailable(lastErr) {
+		lastErr = newTransientCapacityError(lastErr, true)
 	}
 	return nil, nil, nil, nil, lastErr
 }
 
 // tryVolumeAlternative attempts to add a pod with a specific set of volume requirements,
 // checking topology, instance types, and offerings compatibility.
-func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes []*cloudprovider.InstanceType, baseRequirements scheduling.Requirements, volReqs scheduling.Requirements, relaxMinValues bool, allocator *dynamicresources.Allocator) (scheduling.Requirements, []*cloudprovider.InstanceType, []*cloudprovider.Offering, *dynamicresources.AllocationResult, error) {
+func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, podData *PodData, instanceTypes, transientInstanceTypes []*cloudprovider.InstanceType, baseRequirements scheduling.Requirements, volReqs scheduling.Requirements, relaxMinValues bool, allocator *dynamicresources.Allocator) (scheduling.Requirements, []*cloudprovider.InstanceType, []*cloudprovider.Offering, *dynamicresources.AllocationResult, error) {
 	nodeClaimRequirements := scheduling.NewRequirements(baseRequirements.Values()...)
 
 	// Add volume requirements to nodeClaimRequirements ONLY (not to pod's affinity).
@@ -192,7 +212,15 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// Simulate DRA device allocation before instance-type filtering so the topology requirements contributed by the
 	// allocated devices tighten the NodeClaim's requirements and feed the full filtering pipeline.
 	var allocationResult *dynamicresources.AllocationResult
+	// Device allocation isn't simulated against transient instance types, so pods with resource claims are never flagged.
+	trackTransient := n.trackTransientCapacity && !podData.HasResourceClaimRequests
+	if !trackTransient {
+		transientInstanceTypes = nil
+	}
 	if podData.HasResourceClaimRequests && allocator != nil {
+		if len(instanceTypes) == 0 {
+			return nil, nil, nil, nil, fmt.Errorf("no instance type with an available offering")
+		}
 		if podData.ResourceClaimErr != nil {
 			return nil, nil, nil, nil, podData.ResourceClaimErr
 		}
@@ -225,7 +253,7 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 	// Check instance type combinations
 	requests := resources.Merge(n.Spec.Resources.Requests, podData.Requests)
 
-	remaining, unsatisfiableKeys, err := filterInstanceTypesByRequirements(instanceTypes, nodeClaimRequirements, pod, podData.Requests, n.daemonOverheadGroups, requests, relaxMinValues)
+	remaining, transientFits, unsatisfiableKeys, err := filterInstanceTypesByRequirements(instanceTypes, transientInstanceTypes, nodeClaimRequirements, pod, podData.Requests, n.daemonOverheadGroups, requests, relaxMinValues, trackTransient)
 	if relaxMinValues {
 		// Update min values on the requirements if they are relaxed
 		for key, minValues := range unsatisfiableKeys {
@@ -249,7 +277,15 @@ func (n *NodeClaim) tryVolumeAlternative(ctx context.Context, pod *corev1.Pod, p
 			return nil, nil, nil, nil, fmt.Errorf("no instance type satisfies both scheduling and dynamic resource requirements")
 		}
 	}
-	ofs, err := n.offeringsToReserve(ctx, remaining, nodeClaimRequirements)
+	ofs, err := n.offeringsToReserve(ctx, remaining, nodeClaimRequirements, func() bool {
+		// Only evaluated when the pod's only compatible option is a full reservation: would it fall back to a
+		// temporarily unavailable on-demand/spot offering of the same instance types, or of a transient instance type?
+		if !trackTransient || len(transientFits) != 0 {
+			return len(transientFits) != 0
+		}
+		_, fits, _, _ := filterInstanceTypesByRequirements(nil, remaining, nodeClaimRequirements, pod, podData.Requests, n.daemonOverheadGroups, requests, relaxMinValues, true)
+		return len(fits) != 0
+	})
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -263,6 +299,8 @@ func (n *NodeClaim) Add(ctx context.Context, pod *corev1.Pod, podData *PodData, 
 	// Update node
 	n.Pods = append(n.Pods, pod)
 	n.InstanceTypeOptions = instanceTypes
+	// Transient capacity is only evaluated for a pod on a fresh NodeClaim; errors from in-flight NodeClaims are discarded.
+	n.transientInstanceTypeOptions, n.trackTransientCapacity = nil, false
 	n.volumes.Insert(volumes)
 	// Daemon overhead is excluded here to avoid double-counting
 	n.Spec.Resources.Requests = resources.Merge(n.Spec.Resources.Requests, podData.Requests)
@@ -318,6 +356,7 @@ func (n *NodeClaim) offeringsToReserve(
 	ctx context.Context,
 	instanceTypes []*cloudprovider.InstanceType,
 	nodeClaimRequirements scheduling.Requirements,
+	hasTransientFallback func() bool,
 ) (cloudprovider.Offerings, error) {
 	if !opts.FromContext(ctx).FeatureGates.ReservedCapacity {
 		return nil, nil
@@ -386,6 +425,11 @@ func (n *NodeClaim) offeringsToReserve(
 	// PreferencePolicy=Respect, which hides an on-demand/spot fallback). This reproduces the pre-decouple behavior, where a
 	// full reservation was Available=false and simply wasn't offered here.
 	if onlyFullReservations {
+		// If the on-demand/spot fallback exists but is only temporarily unavailable (e.g. ICE), the pod would have fit had
+		// it been available: say so, so callers can wait for it rather than treating the pod as unschedulable.
+		if hasTransientFallback() {
+			return nil, newTransientCapacityError(fmt.Errorf("the only compatible reserved offering is full; falling through to other NodePools"), true)
+		}
 		return nil, fmt.Errorf("the only compatible reserved offering is full; falling through to other NodePools")
 	}
 
@@ -493,6 +537,9 @@ type InstanceTypeFilterError struct {
 	fitsAndOffering          bool
 	minValuesIncompatibleErr error
 
+	// fitsIfAvailable indicates the pod would have fit had temporarily unavailable offerings been available.
+	fitsIfAvailable bool
+
 	// We capture requirements so that we can know what the requirements were when evaluating instance type compatibility
 	requirements scheduling.Requirements
 	// We capture podRequests here since when a pod can't schedule due to requests, it's because the pod
@@ -527,6 +574,11 @@ func (e InstanceTypeFilterError) resourcesString() string {
 		return minStr
 	}
 	return fmt.Sprintf("min=%s, max=%s", minStr, maxStr)
+}
+
+// WouldFitIfAvailable reports whether the pod would have fit had the temporarily unavailable offerings been available.
+func (e InstanceTypeFilterError) WouldFitIfAvailable() bool {
+	return e.fitsIfAvailable
 }
 
 func (e InstanceTypeFilterError) Error() string {
@@ -581,8 +633,11 @@ func (e InstanceTypeFilterError) Error() string {
 	return fmt.Sprintf("no instance type met the requirements/resources/offering tuple, requirements=%s, resources=%s", e.requirements, e.resourcesString())
 }
 
-func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, pod *corev1.Pod, podRequests corev1.ResourceList, daemonOverheadGroups []DaemonOverheadGroup, totalRequests corev1.ResourceList, relaxMinValues bool) (cloudprovider.InstanceTypes, map[string]int, error) {
-	unsatisfiableKeys := map[string]int{}
+// filterInstanceTypesByRequirements returns the instance types that meet the requirements, fit the requests and have a
+// compatible available offering and, if trackTransient, transientFits: the instance types from instanceTypes or
+// transientInstanceTypes that instead fit with a compatible transient offering (see TransientAllocatableOfferingsList).
+func filterInstanceTypesByRequirements(instanceTypes, transientInstanceTypes []*cloudprovider.InstanceType, requirements scheduling.Requirements, pod *corev1.Pod, podRequests corev1.ResourceList, daemonOverheadGroups []DaemonOverheadGroup, totalRequests corev1.ResourceList, relaxMinValues, trackTransient bool) (remaining, transientFits cloudprovider.InstanceTypes, unsatisfiableKeys map[string]int, _ error) {
+	unsatisfiableKeys = map[string]int{}
 	// We hold the results of our scheduling simulation inside of this InstanceTypeFilterError struct
 	// to reduce the CPU load of having to generate the error string for a failed scheduling simulation
 	err := InstanceTypeFilterError{
@@ -597,10 +652,14 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 		requirements: requirements,
 		podRequests:  podRequests,
 	}
-	remaining := cloudprovider.InstanceTypes{}
+	remaining = cloudprovider.InstanceTypes{}
 	// exposed host ports on the pod
 	hostPorts := scheduling.GetHostPorts(pod)
 	eligibleInstanceTypes := sets.New(instanceTypes...)
+	var eligibleTransientInstanceTypes sets.Set[*cloudprovider.InstanceType]
+	if trackTransient {
+		eligibleTransientInstanceTypes = sets.New(transientInstanceTypes...)
+	}
 
 	for _, group := range daemonOverheadGroups {
 		if portUsageErr := group.HostPortUsage.Conflicts(pod, hostPorts); portUsageErr != nil {
@@ -617,6 +676,9 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 
 		for _, it := range group.InstanceTypes {
 			if !eligibleInstanceTypes.Has(it) {
+				if eligibleTransientInstanceTypes.Has(it) && fitsTransient(it, totalRequestsForInstanceType, requirements) {
+					transientFits = append(transientFits, it)
+				}
 				continue
 			}
 			// the tradeoff to not short-circuiting on the filtering is that we can report much better error messages
@@ -638,9 +700,13 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 			// any errors.
 			if itCompat && itFits && itHasOffering {
 				remaining = append(remaining, it)
+			} else if trackTransient && fitsTransient(it, totalRequestsForInstanceType, requirements) {
+				transientFits = append(transientFits, it)
 			}
 		}
 	}
+
+	err.fitsIfAvailable = fitsIfAvailable(remaining, transientFits, requirements, relaxMinValues)
 
 	if requirements.HasMinValues() {
 		// We don't care about the minimum number of instance types that meet our requirements here, we only care if they meet our requirements.
@@ -655,9 +721,22 @@ func filterInstanceTypesByRequirements(instanceTypes []*cloudprovider.InstanceTy
 		}
 	}
 	if len(remaining) == 0 {
-		return nil, unsatisfiableKeys, err
+		return nil, transientFits, unsatisfiableKeys, err
 	}
-	return remaining, unsatisfiableKeys, nil
+	return remaining, transientFits, unsatisfiableKeys, nil
+}
+
+// fitsIfAvailable reports whether the pod would fit had transientFits been available; under Strict minValues, they and
+// remaining must satisfy minValues together.
+func fitsIfAvailable(remaining, transientFits cloudprovider.InstanceTypes, requirements scheduling.Requirements, relaxMinValues bool) bool {
+	if len(transientFits) == 0 {
+		return false
+	}
+	if relaxMinValues || !requirements.HasMinValues() {
+		return true
+	}
+	_, _, err := slices.Concat(remaining, transientFits).SatisfiesMinValues(requirements)
+	return err == nil
 }
 
 func compatible(instanceType *cloudprovider.InstanceType, requirements scheduling.Requirements) bool {
@@ -678,6 +757,26 @@ func fits(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList
 		}
 	}
 	return false, hasOffering
+}
+
+// fitsTransient reports whether the instance type meets the requirements and fits the requests on a compatible transient
+// offering (see TransientAllocatableOfferingsList).
+func fitsTransient(instanceType *cloudprovider.InstanceType, requests corev1.ResourceList, requirements scheduling.Requirements) bool {
+	groups := instanceType.TransientAllocatableOfferingsList()
+	if len(groups) == 0 || !compatible(instanceType, requirements) {
+		return false
+	}
+	for _, group := range groups {
+		if !resources.Fits(requests, group.Allocatable) {
+			continue
+		}
+		for _, of := range group.Offerings {
+			if requirements.IsCompatible(of.Requirements, scheduling.AllowUndefinedWellKnownLabels) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // filterInstanceTypesByVolumeAttachmentLimits returns the instance types which can support the given volumes. Instance types

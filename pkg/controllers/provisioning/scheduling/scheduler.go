@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -102,9 +103,18 @@ type options struct {
 	// disruption candidate will free when it is terminated. Used by the terminate-first "would the pods fit once the
 	// slot is freed?" pass.
 	creditReservationCapacity map[string]int
+	// trackTransientCapacity makes pod errors report whether pods would have scheduled had temporarily unavailable
+	// offerings been available. See TrackTransientCapacity.
+	trackTransientCapacity bool
 }
 
 type Options = option.Function[options]
+
+// TrackTransientCapacity makes each failing pod's error report whether the pod would have scheduled had transiently
+// unavailable offerings been available (see Results.NonPendingPodsWouldFitIfAvailable), without changing placements.
+var TrackTransientCapacity = func(opts *options) {
+	opts.trackTransientCapacity = true
+}
 
 var DisableReservedCapacityFallback = func(opts *options) {
 	opts.reservedOfferingMode = ReservedOfferingModeStrict
@@ -183,7 +193,9 @@ func NewScheduler(
 	templates := lo.FilterMap(nodePools, func(np *v1.NodePool, _ int) (*NodeClaimTemplate, bool) {
 		var err error
 		nct := NewNodeClaimTemplate(np)
-		nct.InstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
+		// Instance types whose only compatible offerings are temporarily unavailable are kept aside (never launched) so a
+		// pod that fails to schedule can report whether it would have fit had they been available.
+		nct.InstanceTypeOptions, nct.transientInstanceTypeOptions, _, err = filterInstanceTypesByRequirements(instanceTypes[np.Name], nil, nct.Requirements, &corev1.Pod{}, corev1.ResourceList{}, []DaemonOverheadGroup{{InstanceTypes: instanceTypes[np.Name], HostPortUsage: scheduling.NewHostPortUsage()}}, corev1.ResourceList{}, minValuesPolicy == karpopts.MinValuesPolicyBestEffort, resolved.trackTransientCapacity)
 		if len(nct.InstanceTypeOptions) == 0 {
 			if instanceTypeFilterErr, ok := lo.ErrorsAs[InstanceTypeFilterError](err); ok && instanceTypeFilterErr.minValuesIncompatibleErr != nil {
 				recorder.Publish(NoCompatibleInstanceTypes(np, true))
@@ -192,7 +204,8 @@ func NewScheduler(
 				recorder.Publish(NoCompatibleInstanceTypes(np, false))
 				log.FromContext(ctx).WithValues("NodePool", klog.KObj(np)).Info("skipping, nodepool requirements filtered out all instance types")
 			}
-			return nil, false
+			// Keep the NodePool if some instance types are only temporarily unavailable, to report pods that would fit.
+			return nct, len(nct.transientInstanceTypeOptions) != 0
 		}
 		return nct, true
 	})
@@ -214,6 +227,7 @@ func NewScheduler(
 		reservationManager:        reservationManager,
 		reservedOfferingMode:      resolved.reservedOfferingMode,
 		creditReservationCapacity: resolved.creditReservationCapacity,
+		trackTransientCapacity:    resolved.trackTransientCapacity,
 		preferencePolicy:          resolved.preferencePolicy,
 		minValuesPolicy:           minValuesPolicy,
 		numConcurrentReconciles:   lo.Ternary(resolved.numConcurrentReconciles > 0, resolved.numConcurrentReconciles, 1),
@@ -281,6 +295,7 @@ type Scheduler struct {
 	// rather than full — the ReservationManager capacity alone can't distinguish a genuinely-full reservation from one
 	// pessimistically drained this pass, so the offering's static capacity plus this credit is the source of truth.
 	creditReservationCapacity map[string]int
+	trackTransientCapacity    bool // see TrackTransientCapacity
 	preferencePolicy          PreferencePolicy
 	minValuesPolicy           karpopts.MinValuesPolicy
 	numConcurrentReconciles   int
@@ -556,7 +571,15 @@ func (s *Scheduler) Solve(ctx context.Context, pods []*corev1.Pod) (Results, err
 	return results, ctx.Err()
 }
 
-func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
+func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) (err error) {
+	// Whether the pod would fit if available is sticky across relaxation steps: a what-if simulation with the unavailable
+	// offerings available would have placed the pod at the first step where it fit.
+	wouldFit := false
+	defer func() {
+		if err != nil && wouldFit && !wouldFitIfAvailable(err) && !IsReservedOfferingError(err) && !errors.Is(err, context.DeadlineExceeded) {
+			err = newTransientCapacityError(err, true)
+		}
+	}()
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -565,6 +588,7 @@ func (s *Scheduler) trySchedule(ctx context.Context, p *corev1.Pod) error {
 		if err == nil {
 			return nil
 		}
+		wouldFit = wouldFit || wouldFitIfAvailable(err)
 		// We should only relax the pod's requirements when the error is not a reserved offering error because the pod may be
 		// able to schedule later without relaxing constraints. This could occur in this scheduling run, if other NodeClaims
 		// release the required reservations when constrained, or in subsequent runs. For an example, reference the following
@@ -748,6 +772,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 	errs := make([]error, len(s.nodeClaimTemplates))
 	parallelizeUntil(s.numConcurrentReconciles, len(s.nodeClaimTemplates), func(i int) bool {
 		its := s.nodeClaimTemplates[i].InstanceTypeOptions
+		transientITs := s.nodeClaimTemplates[i].transientInstanceTypeOptions
 		// if limits have been applied to the nodepool, ensure we filter instance types to avoid violating those limits
 		if remaining, ok := s.remainingResources[s.nodeClaimTemplates[i].NodePoolName]; ok {
 			// Node limits can be enforced early, since we know exactly how much capacity in nodes will be consumed by any instance type (1 node).
@@ -757,7 +782,8 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 				return true
 			}
 			its = filterByRemainingResources(its, remaining)
-			if len(its) == 0 {
+			transientITs = filterByRemainingResources(transientITs, remaining)
+			if len(its) == 0 && len(transientITs) == 0 {
 				errs[i] = serrors.Wrap(fmt.Errorf("all available instance types exceed limits for nodepool"), "NodePool", klog.KRef("", s.nodeClaimTemplates[i].NodePoolName))
 				return true
 			} else if len(s.nodeClaimTemplates[i].InstanceTypeOptions) != len(its) {
@@ -768,7 +794,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 					"total", len(s.nodeClaimTemplates[i].InstanceTypeOptions))
 			}
 		}
-		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity)
+		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverheadGroups[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode, s.creditReservationCapacity, transientITs, s.trackTransientCapacity)
 		r, its, ofs, result, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], volumes, s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort, s.allocator)
 		if err != nil {
 			errs[i] = err
@@ -828,6 +854,10 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod, volu
 		s.newNodeClaims = append(s.newNodeClaims, newNodeClaim)
 		s.remainingResources[newNodeClaim.NodePoolName] = subtractMax(s.remainingResources[newNodeClaim.NodePoolName], newNodeClaim.InstanceTypeOptions)
 		return nil
+	}
+	if idx != math.MaxInt && s.trackTransientCapacity {
+		// Templates after a ReservedOfferingError aren't considered, so only those before it can flag the pod.
+		return newTransientCapacityError(multierr.Combine(errs...), lo.ContainsBy(errs[:idx], wouldFitIfAvailable))
 	}
 	return multierr.Combine(errs...)
 }
@@ -1013,7 +1043,12 @@ type DaemonOverheadGroup struct {
 func buildDaemonOverheadGroups(ctx context.Context, store *prediction.Store, nodeClaimTemplates []*NodeClaimTemplate, daemonSetPods []*corev1.Pod) map[*NodeClaimTemplate][]DaemonOverheadGroup {
 	return lo.SliceToMap(nodeClaimTemplates, func(nct *NodeClaimTemplate) (*NodeClaimTemplate, []DaemonOverheadGroup) {
 		groups := map[string]*DaemonOverheadGroup{}
-		for _, it := range nct.InstanceTypeOptions {
+		// Transient instance types are grouped too so a pod's fit on them accounts for daemon overhead and host ports.
+		its := nct.InstanceTypeOptions
+		if len(nct.transientInstanceTypeOptions) != 0 {
+			its = slices.Concat(its, nct.transientInstanceTypeOptions)
+		}
+		for _, it := range its {
 			compatible := lo.Filter(daemonSetPods, func(p *corev1.Pod, _ int) bool {
 				if pod.HasDRARequirements(p) && karpopts.FromContext(ctx).IgnoreDRARequests {
 					return false

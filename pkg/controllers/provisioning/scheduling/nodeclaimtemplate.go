@@ -61,6 +61,9 @@ type NodeClaimTemplate struct {
 	InstanceTypeOptions cloudprovider.InstanceTypes
 	Requirements        scheduling.Requirements
 	IsStaticNodeClaim   bool
+
+	// transientInstanceTypeOptions are compatible instance types whose only compatible offerings are temporarily unavailable.
+	transientInstanceTypeOptions cloudprovider.InstanceTypes
 }
 
 func NewNodeClaimTemplate(nodePool *v1.NodePool) *NodeClaimTemplate {
