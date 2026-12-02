@@ -27,6 +27,7 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,6 +37,7 @@ import (
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
+	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -261,12 +263,20 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
-// toleration. The threshold rounds up so one unhealthy node does not halt repair in small pools.
+// toleration. A node rebooting to resolve drift isn't counted as unhealthy, since the reboot itself takes it NotReady
+// and a drift rollout would otherwise halt repair. Repair reboots still count, so a failing repair wave still trips the
+// breaker. The threshold rounds up so one unhealthy node does not halt repair in small pools.
 func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}
 	if err := r.kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
+	}
+	driftRebooting := sets.New[string]()
+	for n := range r.cluster.Nodes() {
+		if n.Node != nil && isDriftReboot(n) {
+			driftRebooting.Insert(n.Node.Name)
+		}
 	}
 	total := map[string]int{}
 	unhealthy := map[string]int{}
@@ -277,7 +287,7 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 			continue
 		}
 		total[nodePool]++
-		if lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+		if !driftRebooting.Has(node.Name) && lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
 			unhealthy[nodePool]++
 		}
 	}
@@ -290,6 +300,16 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 		}
 	}
 	return tripped, nil
+}
+
+// isDriftReboot returns whether the node is rebooting, or re-initializing after a reboot, that drift committed. The
+// disruption controller clears DisruptionReason once the reboot ends, so this mostly covers the reboot itself.
+func isDriftReboot(n *state.StateNode) bool {
+	if !n.RebootInProgress() && !n.RebootReinitializing() {
+		return false
+	}
+	cond := n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
+	return cond.IsTrue() && cond.Reason == string(v1.DisruptionReasonDrifted)
 }
 
 // effectiveDrainBound returns the drain bound for the candidate, carried on the Command and applied by the queue
