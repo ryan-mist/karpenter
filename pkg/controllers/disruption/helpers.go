@@ -180,7 +180,8 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 //     replaces-first with these Results (as it always has).
 //
 //  2. Only if pass 1 leaves pods pending AND terminateFirstEnabled is set by the caller AND the candidate itself holds a
-//     reservation: if the NodePool's non-reserved fallback is only transiently unavailable (e.g. ICE), wait for it.
+//     reservation: if pass 1 reports that every unplaced pod would have scheduled had the temporarily unavailable
+//     non-reserved offerings (e.g. ICE) been available (scheduling.Results.NonPendingPodsWouldFitIfAvailable), wait.
 //     Otherwise, re-simulate in strict mode with the candidate's reservation slot credited back (modeling the slot it
 //     will free on termination). If every pod then places, terminateFirst is true — deleting the candidate is exactly
 //     what unblocks the reschedule. Strict mode makes surplus pods that wouldn't fit the freed slot fail rather than
@@ -199,20 +200,25 @@ func SimulateSchedulingWithReservedFallback(
 	terminateFirstEnabled bool,
 	simulationOpts SimulationOptions,
 ) (results scheduling.Results, terminateFirst bool, err error) {
-	// Pass 1: replace-first feasibility.
-	results, err = SimulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder, nil, simulationOpts, candidate)
-	if err != nil || results.AllNonPendingPodsScheduled() {
-		return results, false, err
-	}
-
 	// The gate is caller-supplied so each method controls terminate-first independently (drift: TerminateFirstDrift,
 	// repair: TerminateFirstRepair). Only a reserved candidate is eligible: its slot is finite and exclusive, so a
 	// replacement can't be staged until the old node frees it — on-demand/spot can just add a node (replace-first).
 	reservationID := candidate.Labels()[cloudprovider.ReservationIDLabel]
-	if !terminateFirstEnabled || candidate.capacityType != v1.CapacityTypeReserved || reservationID == "" {
-		return results, false, nil
+	eligible := terminateFirstEnabled && candidate.capacityType == v1.CapacityTypeReserved && reservationID != ""
+
+	// Pass 1: replace-first feasibility. For an eligible candidate the scheduler also reports, inline, whether each pod
+	// that fails would have scheduled had temporarily unavailable offerings been available.
+	var pass1Opts []scheduling.Options
+	if eligible {
+		pass1Opts = append(pass1Opts, scheduling.TrackTransientCapacity)
 	}
-	if awaitsTransientCapacity(ctx, provisioner.CloudProvider(), candidate) {
+	results, err = SimulateScheduling(ctx, kubeClient, cluster, provisioner, clk, recorder, pass1Opts, simulationOpts, candidate)
+	if err != nil || results.AllNonPendingPodsScheduled() || !eligible {
+		return results, false, err
+	}
+	// Every unplaced pod would have scheduled had the temporarily unavailable (e.g. ICE'd) on-demand/spot offerings been
+	// available: wait for that capacity rather than terminating first.
+	if results.NonPendingPodsWouldFitIfAvailable() {
 		return results, false, nil
 	}
 
@@ -449,18 +455,13 @@ func mapCandidates(proposed, current []*Candidate) []*Candidate {
 	})
 }
 
-// templateCompatible reports whether the NodePool template could launch into the offering. An offering outside its
-// instance type's zones can never launch.
-func templateCompatible(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
-	return templateCompatibleInstanceType(nct, it) && templateCompatibleOffering(nct, it, o)
-}
-
-// templateCompatibleInstanceType is templateCompatible's instance-type half.
+// templateCompatibleInstanceType reports whether the NodePool template could launch the instance type.
 func templateCompatibleInstanceType(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType) bool {
 	return nct.Requirements.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
 }
 
-// templateCompatibleOffering is templateCompatible's offering half.
+// templateCompatibleOffering reports whether the NodePool template could launch into the offering. An offering outside
+// its instance type's zones can never launch.
 func templateCompatibleOffering(nct *scheduling.NodeClaimTemplate, it *cloudprovider.InstanceType, o *cloudprovider.Offering) bool {
 	return it.Requirements.Get(corev1.LabelTopologyZone).Has(o.Zone()) &&
 		nct.Requirements.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
@@ -497,35 +498,6 @@ func staticReservations(ctx context.Context, cloudProvider cloudprovider.CloudPr
 		}
 	}
 	return true, offered, nil
-}
-
-// awaitsTransientCapacity reports whether the candidate's NodePool has a non-reserved offering that's only transiently
-// unavailable (Compatible but not Available) and that every reschedulable pod could use.
-func awaitsTransientCapacity(ctx context.Context, cloudProvider cloudprovider.CloudProvider, c *Candidate) bool {
-	// The simulation drops instance types with no Available offering, so look them up.
-	its, err := cloudProvider.GetInstanceTypes(ctx, c.NodePool)
-	if err != nil {
-		// We can't rule out a fallback that may come back, so wait.
-		log.FromContext(ctx).Error(serrors.Wrap(fmt.Errorf("getting instance types, %w", err), "NodePool", klog.KObj(c.NodePool)), "waiting instead of terminating first")
-		return true
-	}
-	nct := scheduling.NewNodeClaimTemplate(c.NodePool)
-	podReqs := lo.Map(c.reschedulablePods, func(p *corev1.Pod, _ int) pkgscheduling.Requirements {
-		return pkgscheduling.NewStrictPodRequirements(p)
-	})
-	for _, it := range its {
-		for _, o := range it.Offerings {
-			if o.Available || !o.Compatible || o.CapacityType() == v1.CapacityTypeReserved || !templateCompatible(nct, it, o) {
-				continue
-			}
-			if lo.EveryBy(podReqs, func(r pkgscheduling.Requirements) bool {
-				return r.IsCompatible(it.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels) && r.IsCompatible(o.Requirements, pkgscheduling.AllowUndefinedWellKnownLabels)
-			}) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // holdsOfferedReservation reports whether the candidate holds a slot in a reservation that's still offered, so
