@@ -64,11 +64,6 @@ type DriftReason string
 // DisruptionAction identifies how core should disrupt a NodeClaim, for repair policies and drift.
 type DisruptionAction string
 
-// RepairAction is the action requested by a repair policy.
-//
-// Deprecated: use DisruptionAction.
-type RepairAction = DisruptionAction
-
 const (
 	// NoOp means no disruption is needed. It is only valid in a DriftStatus; repair policies must not use it.
 	NoOp DisruptionAction = "NoOp"
@@ -137,7 +132,7 @@ type RepairPolicy struct {
 	// are compressed to dense ranks, with earlier eligibility breaking equal-priority ties across conditions.
 	Priority int
 	// Action is the repair operation requested by this policy.
-	Action RepairAction
+	Action DisruptionAction
 }
 
 // CloudProvider interface is implemented by cloud providers to support provisioning.

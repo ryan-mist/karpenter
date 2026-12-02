@@ -68,7 +68,7 @@ var _ = Describe("Repair Policies", func() {
 	})
 
 	DescribeTable("validating complete policy sets",
-		func(policies []cloudprovider.RepairPolicy, actions sets.Set[cloudprovider.RepairAction], errorSubstring string) {
+		func(policies []cloudprovider.RepairPolicy, actions sets.Set[cloudprovider.DisruptionAction], errorSubstring string) {
 			_, err := newRepairPolicyMatcher(policies, actions)
 			if errorSubstring == "" {
 				Expect(err).NotTo(HaveOccurred())
