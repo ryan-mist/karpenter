@@ -46,6 +46,7 @@ var env *test.Environment
 var cluster *state.Cluster
 var nodeController *informer.NodeController
 var nodeClaimController *informer.NodeClaimController
+var podController *informer.PodController
 var metricsStateController *node.Controller
 var cloudProvider *fake.CloudProvider
 
@@ -65,6 +66,7 @@ var _ = BeforeSuite(func() {
 	clusterCost := cost.NewClusterCost(ctx, cloudProvider, env.Client)
 	nodeController = informer.NewNodeController(env.Client, cluster)
 	nodeClaimController = informer.NewNodeClaimController(env.Client, cloudProvider, cluster, clusterCost)
+	podController = informer.NewPodController(env.Client, cluster)
 	metricsStateController = node.NewController(cluster)
 })
 
@@ -166,5 +168,58 @@ var _ = Describe("Node Metrics", func() {
 			"node_name": node.GetName(),
 		})
 		Expect(found).To(BeFalse())
+	})
+	It("should remove every node gauge's series when the node is deleted", func() {
+		gauges := []string{
+			"karpenter_nodes_allocatable", "karpenter_nodes_total_pod_requests", "karpenter_nodes_total_pod_limits",
+			"karpenter_nodes_total_daemon_requests", "karpenter_nodes_total_daemon_limits", "karpenter_nodes_system_overhead",
+			"karpenter_nodes_current_lifetime_seconds",
+		}
+		pod := test.Pod(test.PodOptions{
+			NodeName:             node.Name,
+			ResourceRequirements: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+		})
+		node.Status.Capacity = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("5001")}
+		ExpectApplied(ctx, env.Client, node, pod)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectReconcileSucceeded(ctx, podController, client.ObjectKeyFromObject(pod))
+		ExpectSingletonReconciled(ctx, metricsStateController)
+		for _, name := range []string{"karpenter_nodes_allocatable", "karpenter_nodes_total_pod_requests", "karpenter_nodes_total_pod_limits", "karpenter_nodes_system_overhead", "karpenter_nodes_current_lifetime_seconds"} {
+			_, found := FindMetricWithLabelValues(name, map[string]string{"node_name": node.GetName()})
+			Expect(found).To(BeTrue(), name)
+		}
+
+		ExpectDeleted(ctx, env.Client, pod, node)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectSingletonReconciled(ctx, metricsStateController)
+		for _, name := range gauges {
+			_, found := FindMetricWithLabelValues(name, map[string]string{"node_name": node.GetName()})
+			Expect(found).To(BeFalse(), name)
+		}
+	})
+	It("should remove a resource type's series when no node has it any more", func() {
+		gpu := corev1.ResourceName("example.com/gpu")
+		node.Status.Allocatable[gpu] = resource.MustParse("4")
+		ExpectApplied(ctx, env.Client, node)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectSingletonReconciled(ctx, metricsStateController)
+		_, found := FindMetricWithLabelValues("karpenter_cluster_utilization_percent", map[string]string{metrics.ResourceTypeLabel: gpu.String()})
+		Expect(found).To(BeTrue())
+		_, found = FindMetricWithLabelValues("karpenter_nodes_allocatable", map[string]string{"node_name": node.GetName(), metrics.ResourceTypeLabel: gpu.String()})
+		Expect(found).To(BeTrue())
+
+		delete(node.Status.Allocatable, gpu)
+		ExpectApplied(ctx, env.Client, node)
+		ExpectReconcileSucceeded(ctx, nodeController, client.ObjectKeyFromObject(node))
+		ExpectSingletonReconciled(ctx, metricsStateController)
+		_, found = FindMetricWithLabelValues("karpenter_cluster_utilization_percent", map[string]string{metrics.ResourceTypeLabel: gpu.String()})
+		Expect(found).To(BeFalse())
+		_, found = FindMetricWithLabelValues("karpenter_nodes_allocatable", map[string]string{"node_name": node.GetName(), metrics.ResourceTypeLabel: gpu.String()})
+		Expect(found).To(BeFalse())
+		// the node and the resource types it still has keep their series
+		_, found = FindMetricWithLabelValues("karpenter_cluster_utilization_percent", map[string]string{metrics.ResourceTypeLabel: corev1.ResourceCPU.String()})
+		Expect(found).To(BeTrue())
+		_, found = FindMetricWithLabelValues("karpenter_nodes_allocatable", map[string]string{"node_name": node.GetName(), metrics.ResourceTypeLabel: corev1.ResourceCPU.String()})
+		Expect(found).To(BeTrue())
 	})
 })

@@ -55,6 +55,9 @@ var (
 	nodeNameLabel  = opmetrics.Label{Name: nodeName, Help: "The name of the node.", Key: true}
 	nodePhaseLabel = opmetrics.Label{Name: nodePhase, Help: "The node's lifecycle phase, e.g. `Pending`, `Running`."}
 	managedLabel   = opmetrics.Label{Name: managed, Help: "Whether the node is managed by Karpenter.", Values: metrics.BoolValues}
+	// resourceTypeKeyLabel keys cluster utilization, which has a series per resource
+	// type, so that ReplaceAll can delete the series of resource types now gone.
+	resourceTypeKeyLabel = func() opmetrics.Label { l := metrics.ResourceType; l.Key = true; return l }()
 )
 
 var (
@@ -156,7 +159,7 @@ func initializeMetrics() {
 			Name:      "utilization_percent",
 			Help:      "Utilization of allocatable resources by pod requests",
 		},
-		[]opmetrics.Label{metrics.ResourceType},
+		[]opmetrics.Label{resourceTypeKeyLabel},
 		opmetrics.Alpha,
 	)
 }
@@ -184,19 +187,11 @@ func nodeLabelNames() []opmetrics.Label {
 
 type Controller struct {
 	cluster *state.Cluster
-	// nodes and resourceTypes are the node names and cluster utilization resource types
-	// the last reconcile emitted, so the next can delete the series of those now gone.
-	nodes         sets.Set[string]
-	resourceTypes sets.Set[string]
 }
 
 func NewController(cluster *state.Cluster) *Controller {
 	initializeMetrics()
-	return &Controller{
-		cluster:       cluster,
-		nodes:         sets.New[string](),
-		resourceTypes: sets.New[string](),
-	}
+	return &Controller{cluster: cluster}
 }
 
 func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
@@ -206,28 +201,22 @@ func (c *Controller) Reconcile(ctx context.Context) (reconciler.Result, error) {
 		return n.Node == nil
 	})
 
-	names := sets.New[string]()
+	// ReplaceAll deletes the series of nodes and resource types now gone, so every gauge
+	// is replaced, even without series.
+	series := map[opmetrics.GaugeMetric][]opmetrics.Sample{
+		Allocatable: nil, TotalPodRequests: nil, TotalPodLimits: nil, TotalDaemonRequests: nil, TotalDaemonLimits: nil, SystemOverhead: nil, Lifetime: nil,
+	}
 	for _, n := range nodes {
-		names.Insert(n.Node.Name)
-		for gauge, series := range buildMetrics(n) {
-			gauge.ReplaceByKey(map[string]string{nodeName: n.Node.Name}, series...)
+		for gauge, s := range buildMetrics(n) {
+			series[gauge] = append(series[gauge], s...)
 		}
 	}
-	for name := range c.nodes.Difference(names) {
-		for _, gauge := range []opmetrics.GaugeMetric{Allocatable, TotalPodRequests, TotalPodLimits, TotalDaemonRequests, TotalDaemonLimits, SystemOverhead, Lifetime} {
-			gauge.DeleteByKey(map[string]string{nodeName: name})
-		}
+	series[ClusterUtilization] = lo.MapToSlice(buildClusterUtilization(nodes), func(resourceType string, v float64) opmetrics.Sample {
+		return opmetrics.Sample{Value: v, Labels: map[string]string{metrics.ResourceTypeLabel: resourceType}}
+	})
+	for gauge, s := range series {
+		gauge.ReplaceAll(s...)
 	}
-	c.nodes = names
-
-	utilization := buildClusterUtilization(nodes)
-	for resourceType, v := range utilization {
-		ClusterUtilization.Set(v, map[string]string{metrics.ResourceTypeLabel: resourceType})
-	}
-	for resourceType := range c.resourceTypes.Difference(sets.KeySet(utilization)) {
-		ClusterUtilization.Delete(map[string]string{metrics.ResourceTypeLabel: resourceType})
-	}
-	c.resourceTypes = sets.KeySet(utilization)
 
 	return reconciler.Result{RequeueAfter: time.Second * 5}, nil
 }
@@ -277,8 +266,7 @@ func buildClusterUtilization(nodes state.StateNodes) map[string]float64 {
 	return res
 }
 
-// buildMetrics returns the series of each node gauge for n. Every gauge is present, even
-// without series, so that ReplaceByKey deletes series n no longer has.
+// buildMetrics returns the series of each node gauge for n.
 func buildMetrics(n *state.StateNode) map[opmetrics.GaugeMetric][]opmetrics.Sample {
 	res := map[opmetrics.GaugeMetric][]opmetrics.Sample{
 		Lifetime: {{Value: time.Since(n.Node.GetCreationTimestamp().Time).Seconds(), Labels: getNodeLabels(n)}},
