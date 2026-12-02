@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clocktesting "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -258,6 +259,23 @@ var _ = Describe("Drift In-Place Reboot", func() {
 			metrics.NodePoolLabel: nodePool.Name,
 			metrics.ReasonLabel:   strings.ToLower(string(v1.DisruptionReasonDrifted)),
 		})
+	})
+	It("should keep the DisruptionReason of a committed reboot when cluster state hasn't observed it yet", func() {
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
+		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		// The reboot is committed in the API server only, so the state node still looks like an idle outdated node.
+		stored := nodeClaims[0].DeepCopy()
+		nodeClaims[0].StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, fmt.Sprintf("rebooting to resolve drift (%s)", amiDrift))
+		nodeClaims[0].StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(v1.DisruptionReasonDrifted), string(v1.DisruptionReasonDrifted))
+		Expect(env.Client.Status().Patch(ctx, nodeClaims[0], client.MergeFrom(stored))).To(Succeed())
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		nc := ExpectExists(ctx, env.Client, nodeClaims[0])
+		Expect(nc.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
+		Expect(nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason)).ToNot(BeNil())
+		Expect(nc.StatusConditions().Get(v1.ConditionTypeDisruptionReason).Reason).To(Equal(string(v1.DisruptionReasonDrifted)))
 	})
 	It("should not commit a reboot for a NodeClaim that is already rebooting in the API server", func() {
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
