@@ -175,8 +175,15 @@ type CloudProvider interface {
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
 	// and how core should resolve it. Providers that do not support in-place remediation never return RebootNode.
-	// A provider must return an error, not NoOp, while an in-place operation it started for the NodeClaim is
-	// unresolved, and must return ReplaceNode once that operation has failed toward the current target.
+	// A provider that resolves drift in place must follow these rules for an in-place operation it started:
+	//   - until it can confirm the operation's outcome, it returns an error, never RebootNode or NoOp. This holds while
+	//     the node reboots and after it re-initializes, since a RebootNode answer then would commit a second reboot
+	//     and a NoOp would clear the Drifted condition before the outcome is known. Core skips the NodeClaim and keeps
+	//     its Drifted condition while GetDriftStatus errors.
+	//   - once the operation has failed toward the current target, it returns ReplaceNode, so a failed attempt is never
+	//     retried in place.
+	//   - once the operation is confirmed to have succeeded, it returns NoOp, or RebootNode only toward a newer target.
+	// The conformance package checks these rules against a provider.
 	// Core reads the status through DriftStatus.Normalize. A status it rejects is logged as an error and treated as not
 	// drifted, so a NodeClaim is never left Drifted without core being able to act on it.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
