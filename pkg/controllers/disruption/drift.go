@@ -106,7 +106,8 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		}
 		// An in-place reboot keeps the node, so it needs no rescheduling simulation or replacement.
 		if driftStatus.Action == cloudprovider.RebootNode {
-			committed, err := commitDriftReboot(ctx, d.kubeClient, d.cluster, d.clock, candidate, driftStatus)
+			committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, candidate, d.Reason(),
+				fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
 			if err != nil {
 				return []Command{}, err
 			}
@@ -186,13 +187,6 @@ func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudPr
 			fmt.Errorf("unsupported drift action %q", driftStatus.Action), "skipping drift candidate")
 		return cloudprovider.DriftStatus{}, false
 	}
-}
-
-// commitDriftReboot commits an in-place reboot that the cloud provider resolves the candidate's drift with.
-func commitDriftReboot(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, clk clock.Clock, candidate *Candidate,
-	driftStatus cloudprovider.DriftStatus) (bool, error) {
-	return commitReboot(ctx, kubeClient, cluster, clk, candidate, v1.DisruptionReasonDrifted,
-		fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
 }
 
 // rebootCommand records a committed reboot. The reboot controller already owns it, so the queue only records it.

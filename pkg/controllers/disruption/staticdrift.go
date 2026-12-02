@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/samber/lo"
@@ -187,7 +188,8 @@ func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate
 			replace = append(replace, c)
 			continue
 		}
-		committed, err := commitDriftReboot(ctx, d.kubeClient, d.cluster, d.clock, c, driftStatus)
+		committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, c, d.Reason(),
+			fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
 		if err != nil {
 			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).Error(err, "skipping static drift candidate, failed committing reboot")
 			continue
