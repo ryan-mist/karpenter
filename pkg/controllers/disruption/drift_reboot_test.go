@@ -346,7 +346,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 			metrics.ReasonLabel: strings.ToLower(string(v1.DisruptionReasonDrifted)),
 		})
 	})
-	It("should reboot while the NodePool is scaling down", func() {
+	It("should neither reboot nor ask the provider while the NodePool is scaling down", func() {
 		nodePool.Spec.Replicas = new(int64(1))
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
@@ -357,8 +357,33 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 
 		ExpectSingletonReconciled(ctx, disruptionController)
 
-		Expect(rebootingNodeClaims()).To(HaveLen(1))
+		Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
 		Expect(queue.GetCommands()).To(BeEmpty())
+
+		// Once the pool is back at its replicas, the reboot goes ahead.
+		nodePool.Spec.Replicas = new(int64(2))
+		ExpectApplied(ctx, env.Client, nodePool)
+		ExpectSingletonReconciled(ctx, disruptionController)
+		Expect(rebootingNodeClaims()).To(HaveLen(1))
+	})
+	It("should ask the provider about at most budget candidates when it replaces them", func() {
+		nodePool.Spec.Replicas = new(int64(20))
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(20, nodePool)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		cloudProvider.GetDriftStatusCalls = nil
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(2))
+		cmds := queue.GetCommands()
+		Expect(cmds).To(HaveLen(2))
+		Expect(lo.Map(cmds, func(cmd *disruption.Command, _ int) string { return cmd.Candidates[0].NodeClaim.Name })).To(
+			ConsistOf(cloudProvider.GetDriftStatusCalls))
 	})
 	It("should consume the budget across passes before the informer observes the committed reboots", func() {
 		nodePool.Spec.Replicas = new(int64(5))

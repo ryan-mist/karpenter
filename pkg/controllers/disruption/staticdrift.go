@@ -80,58 +80,69 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 	for npName, npCandidates := range candidatesByNodePool {
 		np := npCandidates[0].NodePool
 
-		if disruptionBudgetMapping[npName] == 0 {
+		budget := disruptionBudgetMapping[npName]
+		if budget == 0 {
 			continue
 		}
 		if isDriftBackedOff(ctx, d.backoff, d.recorder, np) {
 			continue
 		}
 
-		// A reboot keeps the node, so the replica, limits.nodes and terminate-first gates below, which guard a pre-spun
-		// replacement, don't apply to it. Reboots are committed first and consume the budget; only candidates the
-		// provider replaces, and the budget left over, go on to the replacement path.
-		rebootCmds, replaceCandidates, budget := d.commitReboots(ctx, npCandidates, disruptionBudgetMapping[npName])
-		cmds = append(cmds, rebootCmds...)
-		if len(replaceCandidates) == 0 || budget == 0 {
-			continue
-		}
-		npCandidates = replaceCandidates
-
 		limit, ok := np.Spec.Limits[resources.Node]
 		nodeLimit := lo.Ternary(ok, limit.Value(), int64(math.MaxInt64))
 		// Current nodes (includes in‑flight per your cluster state)
 		runningNodes, _, nodesPendingDisruptionCount := d.cluster.NodePoolState.GetNodeCount(npName)
 
-		// We dont want to disrupt nodes until scale down is complete
+		// We dont want to disrupt nodes until scale down is complete. This holds reboots too, since scale-down may remove
+		// the node anyway, and it keeps the cloud provider from being asked about candidates nothing can disrupt.
 		if int64(runningNodes+nodesPendingDisruptionCount) > lo.FromPtr(np.Spec.Replicas) {
 			continue
 		}
 
-		maxDrifts := lo.Min([]int64{
-			int64(budget),
-			int64(len(npCandidates)),
-		})
-
-		// Full reservations are checked before reserving limits.nodes so the delete-only path never takes a slot. Checked
-		// only with terminate-first enabled, since without it there's nothing to do but replace first.
+		// Full reservations are checked before asking the cloud provider, so a candidate holding a slot in a still-offered
+		// reservation is asked first: it frees a slot the refill can use, so it is the only one that can terminate first.
+		// Checked only with terminate-first enabled, since without it there's nothing to do but replace first.
 		nct := scheduling.NewNodeClaimTemplate(np)
+		reservationsFull := false
+		holdsSlot := func(*Candidate) bool { return false }
 		if options.FromContext(ctx).FeatureGates.TerminateFirstDrift {
-			reservationsFull, offered, err := staticReservations(ctx, d.cloudprovider, np, nct)
+			full, offered, err := staticReservations(ctx, d.cloudprovider, np, nct)
 			// Other NodePools don't depend on this one, and returning here would discard their commands while keeping the
 			// limits.nodes slots they reserved.
 			if err != nil {
 				log.FromContext(ctx).Error(err, "skipping static nodepool, failed checking capacity reservations")
 				continue
 			}
-			if reservationsFull {
-				// Only a candidate holding a slot in a still-offered reservation frees a slot the refill can use, so it goes
-				// first and is the only one that can terminate first; the rest can't be replaced either way.
-				holdsSlot := func(c *Candidate) bool { return holdsOfferedReservation(c, offered) }
+			if full {
+				reservationsFull = true
+				holdsSlot = func(c *Candidate) bool { return holdsOfferedReservation(c, offered) }
 				eligible, rest := lo.FilterReject(npCandidates, func(c *Candidate, _ int) bool { return holdsSlot(c) })
-				cmds = append(cmds, d.unreplaceableCommands(ctx, np, append(eligible, rest...)[:maxDrifts], holdsSlot, TerminateFirstNoReservedCapacity,
-					"static NodePool's capacity reservations are full and cannot stage a replacement")...)
-				continue
+				npCandidates = append(eligible, rest...)
 			}
+		}
+
+		// The cloud provider is asked about at most budget candidates. A reboot keeps the node, so the limits.nodes and
+		// terminate-first gates below, which guard a pre-spun replacement, don't apply to it. Reboots are committed here
+		// and consume the budget; the candidates the provider replaces go on to the replacement path with what is left.
+		rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates[:lo.Min([]int{budget, len(npCandidates)})])
+		cmds = append(cmds, rebootCmds...)
+		budget -= len(rebootCmds)
+		if len(replaceCandidates) == 0 || budget == 0 {
+			continue
+		}
+		npCandidates = replaceCandidates
+
+		maxDrifts := lo.Min([]int64{
+			int64(budget),
+			int64(len(npCandidates)),
+		})
+
+		// Full reservations are handled before reserving limits.nodes so the delete-only path never takes a slot. Only the
+		// reservation holders, which come first, can terminate first; the rest can't be replaced either way.
+		if reservationsFull {
+			cmds = append(cmds, d.unreplaceableCommands(ctx, np, npCandidates[:maxDrifts], holdsSlot, TerminateFirstNoReservedCapacity,
+				"static NodePool's capacity reservations are full and cannot stage a replacement")...)
+			continue
 		}
 
 		// Acquire limits from cluster state without bursting over. maxAllowedDrifts is how many candidates we can drift
@@ -168,18 +179,14 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 	return cmds, nil
 }
 
-// commitReboots asks the cloud provider how to resolve each candidate's drift until the reboots it commits use up the
-// budget. It returns the reboot commands, the ReplaceNode candidates, and the budget left for them. Every replacement
-// candidate seen is returned, not just as many as the budget allows, since the replacement path picks its own
-// candidates (for example the one holding a reservation slot). Candidates the provider can't decide on yet are skipped
-// this pass. A failed commit only skips its candidate, so the reboots already committed in this pass are still recorded.
-func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int) ([]Command, []*Candidate, int) {
+// commitReboots asks the cloud provider how to resolve each candidate's drift and commits the reboots it asks for. It
+// returns the reboot commands and the ReplaceNode candidates, in candidate order. Candidates the provider can't decide on
+// yet are skipped this pass. A failed commit only skips its candidate, so the reboots already committed in this pass are
+// still recorded.
+func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate) ([]Command, []*Candidate) {
 	var cmds []Command
 	var replace []*Candidate
 	for _, c := range candidates {
-		if len(cmds) >= budget {
-			break
-		}
 		driftStatus, ok := resolveDriftStatus(ctx, d.cloudprovider, c)
 		if !ok {
 			continue
@@ -198,7 +205,7 @@ func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate
 			cmds = append(cmds, rebootCommand(c))
 		}
 	}
-	return cmds, replace, budget - len(cmds)
+	return cmds, replace
 }
 
 // unreplaceableCommands handles a NodePool's candidates when it can't stage a replacement: with TerminateFirstDrift, each
