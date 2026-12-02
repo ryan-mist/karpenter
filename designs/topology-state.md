@@ -191,6 +191,9 @@ once per `Simulate`, exactly as today.
 
 ## Rollout: four stages, each a PR
 
+The stage PRs below proved the design. They are re-landed as a stack of small PRs; see
+[topology-state-roadmap.md](topology-state-roadmap.md).
+
 ```mermaid
 flowchart LR
   F["#119 fix: replay placements<br/>(bug on main)"] --> S2
