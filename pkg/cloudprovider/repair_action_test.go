@@ -29,7 +29,13 @@ var _ = Describe("DisruptionAction", func() {
 		Expect(cloudprovider.RebootNode.IsMoreDisruptiveThan(cloudprovider.ReplaceNode)).To(BeFalse())
 		Expect(cloudprovider.ReplaceNode.IsMoreDisruptiveThan(cloudprovider.ReplaceNode)).To(BeFalse())
 	})
-	It("should panic on an unsupported action", func() {
-		Expect(func() { cloudprovider.DisruptionAction("Unknown").IsMoreDisruptiveThan(cloudprovider.ReplaceNode) }).To(Panic())
-	})
+	DescribeTable("should panic on an action it can't rank",
+		func(action cloudprovider.DisruptionAction) {
+			Expect(func() { action.IsMoreDisruptiveThan(cloudprovider.ReplaceNode) }).To(Panic())
+			Expect(func() { cloudprovider.ReplaceNode.IsMoreDisruptiveThan(action) }).To(Panic())
+		},
+		Entry("an unknown action", cloudprovider.DisruptionAction("Unknown")),
+		Entry("NoOp, which is not a disruption", cloudprovider.NoOp),
+		Entry("an empty action", cloudprovider.DisruptionAction("")),
+	)
 })

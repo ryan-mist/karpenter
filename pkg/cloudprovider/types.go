@@ -91,21 +91,19 @@ func (s DriftStatus) Drifted() bool {
 }
 
 // IsMoreDisruptiveThan returns whether the action is more disruptive than another action.
-// It panics if either action is unsupported.
+// It panics if either action is unsupported. NoOp is not a disruption, so ranking it panics too.
 func (a DisruptionAction) IsMoreDisruptiveThan(other DisruptionAction) bool {
-	return repairActionRank(a) > repairActionRank(other)
+	return disruptionActionRank(a) > disruptionActionRank(other)
 }
 
-func repairActionRank(action DisruptionAction) int {
+func disruptionActionRank(action DisruptionAction) int {
 	switch action {
 	case ReplaceNode:
 		return 1
 	case RebootNode:
 		return 0
-	case NoOp:
-		return -1
 	default:
-		panic(fmt.Sprintf("unsupported repair action %q", action))
+		panic(fmt.Sprintf("unsupported disruption action %q", action))
 	}
 }
 
