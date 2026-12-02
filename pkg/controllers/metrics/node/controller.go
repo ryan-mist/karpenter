@@ -57,7 +57,7 @@ var (
 	managedLabel   = opmetrics.Label{Name: managed, Help: "Whether the node is managed by Karpenter.", Values: metrics.BoolValues}
 	// resourceTypeKeyLabel keys cluster utilization, which has a series per resource
 	// type, so that ReplaceAll can delete the series of resource types now gone.
-	resourceTypeKeyLabel = func() opmetrics.Label { l := metrics.ResourceType; l.Key = true; return l }()
+	resourceTypeKeyLabel = metrics.ResourceType.AsKey()
 )
 
 var (

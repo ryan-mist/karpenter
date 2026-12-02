@@ -45,7 +45,7 @@ import (
 
 // nodePoolKey is the nodepool dimension as a Key, for the metrics with a series per
 // resource type of a nodepool.
-var nodePoolKey = func() opmetrics.Label { l := metrics.NodePool; l.Key = true; return l }()
+var nodePoolKey = metrics.NodePool.AsKey()
 
 var (
 	Limit = opmetrics.NewPrometheusGauge(

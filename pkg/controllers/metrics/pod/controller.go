@@ -72,8 +72,8 @@ var (
 	podDynamicResourcesLabel = opmetrics.Label{Name: podDynamicResources, Help: "Whether the pod has DRA (dynamic resource allocation) requirements.", Values: metrics.BoolValues}
 	// podNameKey and podNamespaceKey mark the pod's name and namespace as Key on the
 	// metrics whose other labels can vary for a pod, so its series can be deleted with DeleteByKey.
-	podNameKey      = func() opmetrics.Label { l := podNameLabel; l.Key = true; return l }()
-	podNamespaceKey = func() opmetrics.Label { l := podNamespaceLabel; l.Key = true; return l }()
+	podNameKey      = podNameLabel.AsKey()
+	podNamespaceKey = podNamespaceLabel.AsKey()
 	podPhaseLabel   = opmetrics.Label{
 		Name: podPhase,
 		Help: "The pod's lifecycle phase.",

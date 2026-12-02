@@ -41,7 +41,7 @@ var SchedulingID = opmetrics.Label{
 
 // controllerKey is the controller dimension as a Key, so Solve can delete the
 // previous run's series for its controller with DeleteByKey.
-var controllerKey = func() opmetrics.Label { l := metrics.Controller; l.Key = true; return l }()
+var controllerKey = metrics.Controller.AsKey()
 
 var (
 	DurationSeconds = opmetrics.NewPrometheusHistogram(
