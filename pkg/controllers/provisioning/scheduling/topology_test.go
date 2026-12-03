@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
 var _ = Describe("Topology", func() {
@@ -3371,7 +3372,7 @@ var _ = Describe("Topology", func() {
 			// silently stop guarding the behavior it exists to guard.
 			Eventually(func(g Gomega) {
 				podList := &corev1.PodList{}
-				g.Expect(env.Client.List(ctx, podList, scheduling.TopologyListOptions("default", deducedSelector))).To(Succeed())
+				g.Expect(env.Client.List(ctx, podList, podutils.TopologyListOptions("default", deducedSelector))).To(Succeed())
 				g.Expect(podList.Items).To(HaveLen(2))
 			}, time.Second).Should(Succeed())
 			newPods := ownedPods(2)

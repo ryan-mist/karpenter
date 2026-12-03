@@ -71,6 +71,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/scheduling/dynamicresources"
 	"sigs.k8s.io/karpenter/pkg/test"
 	testv1alpha1 "sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
 const (
@@ -977,10 +978,10 @@ func ExpectSkew(ctx context.Context, c client.Client, namespace string, constrai
 	nodes := &corev1.NodeList{}
 	Expect(c.List(ctx, nodes)).To(Succeed())
 	pods := &corev1.PodList{}
-	Expect(c.List(ctx, pods, scheduling.TopologyListOptions(namespace, constraint.LabelSelector))).To(Succeed())
+	Expect(c.List(ctx, pods, podutils.TopologyListOptions(namespace, constraint.LabelSelector))).To(Succeed())
 	skew := map[string]int{}
 	for i, pod := range pods.Items {
-		if scheduling.IgnoredForTopology(&pods.Items[i]) {
+		if podutils.IgnoredForTopology(&pods.Items[i]) {
 			continue
 		}
 		for _, node := range nodes.Items {

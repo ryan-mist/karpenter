@@ -66,6 +66,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/test/v1alpha1"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 	. "sigs.k8s.io/karpenter/pkg/utils/testing"
 )
 
@@ -5890,7 +5891,7 @@ func ExpectMaxSkew(ctx context.Context, c client.Client, namespace string, const
 	nodes := &corev1.NodeList{}
 	Expect(c.List(ctx, nodes)).To(Succeed())
 	pods := &corev1.PodList{}
-	Expect(c.List(ctx, pods, scheduling.TopologyListOptions(namespace, constraint.LabelSelector))).To(Succeed())
+	Expect(c.List(ctx, pods, podutils.TopologyListOptions(namespace, constraint.LabelSelector))).To(Succeed())
 	skew := map[string]int{}
 
 	nodeMap := map[string]*corev1.Node{}
@@ -5899,7 +5900,7 @@ func ExpectMaxSkew(ctx context.Context, c client.Client, namespace string, const
 	}
 
 	for i, pod := range pods.Items {
-		if scheduling.IgnoredForTopology(&pods.Items[i]) {
+		if podutils.IgnoredForTopology(&pods.Items[i]) {
 			continue
 		}
 		node := nodeMap[pod.Spec.NodeName]
