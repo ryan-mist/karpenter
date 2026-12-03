@@ -166,8 +166,8 @@ var coreDriftReasons = sets.New(
 // resolveDriftStatus returns how to resolve the candidate's drift, and false when the candidate should be skipped this
 // pass. The Drifted condition can lag, so for provider-detected drift the provider is asked again at commit time:
 // an error (including an in-place operation whose outcome the provider can't confirm yet), a NoOp or an invalid status
-// skips the candidate, and the drift subcontroller clears a stale condition. Drift that core detected itself is replaced without
-// asking the provider.
+// skips the candidate. The drift subcontroller clears the condition after a NoOp, and keeps it after an error or an
+// invalid status, which it reports. Drift that core detected itself is replaced without asking the provider.
 func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
 	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
 	if coreDriftReasons.Has(reason) {
@@ -183,8 +183,9 @@ func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudPr
 		return cloudprovider.DriftStatus{}, false
 	}
 	driftStatus, err = driftStatus.Normalize()
+	// The drift subcontroller logs an invalid status at error level, so it isn't repeated here on every pass.
 	if err != nil {
-		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).Error(err, "skipping drift candidate, invalid drift status")
+		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, invalid drift status, %s", err))
 		return cloudprovider.DriftStatus{}, false
 	}
 	return driftStatus, driftStatus.Drifted()

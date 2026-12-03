@@ -185,8 +185,9 @@ type CloudProvider interface {
 	//     retried in place.
 	//   - once the operation is confirmed to have succeeded, it returns NoOp, or RebootNode only toward a newer target.
 	// The conformance package checks these rules against a provider.
-	// Core reads the status through DriftStatus.Normalize. A status it rejects is logged as an error and treated as not
-	// drifted, so a NodeClaim is never left Drifted without core being able to act on it.
+	// Core reads the status through DriftStatus.Normalize. A status it rejects is logged as an error and ignored: core
+	// keeps the Drifted condition as it is and doesn't disrupt the NodeClaim for drift until the provider returns a
+	// valid status.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.
 	// operationID identifies a logical reboot operation; providers with native idempotency should
