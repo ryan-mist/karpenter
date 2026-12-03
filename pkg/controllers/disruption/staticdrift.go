@@ -121,10 +121,13 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 			}
 		}
 
-		// The cloud provider is asked about at most budget candidates. A reboot keeps the node, so the limits.nodes and
-		// terminate-first gates below, which guard a pre-spun replacement, don't apply to it. Reboots are committed here
-		// and consume the budget; the candidates the provider replaces go on to the replacement path with what is left.
-		rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates[:lo.Min([]int{budget, len(npCandidates)})])
+		// A reboot keeps the node, so the limits.nodes and terminate-first gates below, which guard a pre-spun
+		// replacement, don't apply to it. Reboots are committed here and consume the budget; the candidates the provider
+		// replaces go on to the replacement path with what is left. When the pool is at its node limit and can't
+		// terminate first, a ReplaceNode answer can only be reported blocked this pass, so it doesn't count toward the
+		// asks and can't keep a reboot behind it waiting.
+		replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
+		rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked)
 		cmds = append(cmds, rebootCmds...)
 		budget -= len(rebootCmds)
 		if len(replaceCandidates) == 0 || budget == 0 {
@@ -179,22 +182,34 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 	return cmds, nil
 }
 
-// commitReboots asks the cloud provider how to resolve each candidate's drift and commits the reboots it asks for. It
-// returns the reboot commands and the ReplaceNode candidates, in candidate order. Candidates the provider can't decide on
-// yet are skipped this pass. A failed commit only skips its candidate, so the reboots already committed in this pass are
-// still recorded.
-func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate) ([]Command, []*Candidate) {
+// commitReboots asks the cloud provider how to resolve each candidate's drift, in candidate order, and commits the
+// reboots it asks for. It stops once budget answers count, or after 2*budget calls. Every answer counts except a
+// ReplaceNode one when replaceBlocked, so replacements the pool can't act on don't use up the asks that reboots behind
+// them need, while the calls stay bounded. It returns the reboot commands and the ReplaceNode candidates, in candidate
+// order. Candidates the provider can't decide on yet are skipped this pass. A failed commit only skips its candidate, so
+// the reboots already committed in this pass are still recorded.
+func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked bool) ([]Command, []*Candidate) {
 	var cmds []Command
 	var replace []*Candidate
+	counted, calls := 0, 0
 	for _, c := range candidates {
+		if counted == budget || calls == 2*budget {
+			break
+		}
+		calls++
 		driftStatus, ok := resolveDriftStatus(ctx, d.cloudprovider, c)
 		if !ok {
+			counted++
 			continue
 		}
 		if driftStatus.Action != cloudprovider.RebootNode {
 			replace = append(replace, c)
+			if !replaceBlocked {
+				counted++
+			}
 			continue
 		}
+		counted++
 		committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, c, d.Reason(),
 			fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
 		if err != nil {
@@ -212,9 +227,7 @@ func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate
 // candidate that canTerminateFirst gets a delete-only command; every other candidate is reported blocked.
 func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool, candidates []*Candidate, canTerminateFirst func(*Candidate) bool,
 	reason TerminateFirstReason, blockedReason string) []Command {
-	// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload
-	// with no replacement.
-	terminateFirst := options.FromContext(ctx).FeatureGates.TerminateFirstDrift && np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
+	terminateFirst := terminateFirstAllowed(ctx, np)
 	var cmds []Command
 	for _, c := range candidates {
 		if terminateFirst && canTerminateFirst(c) {
@@ -228,6 +241,13 @@ func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool
 		d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, blockedReason)...)
 	}
 	return cmds
+}
+
+// terminateFirstAllowed reports whether a static NodePool that can't stage a replacement may delete a candidate first.
+// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload with
+// no replacement.
+func terminateFirstAllowed(ctx context.Context, np *v1.NodePool) bool {
+	return options.FromContext(ctx).FeatureGates.TerminateFirstDrift && np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
 }
 
 func (d *StaticDrift) Reason() v1.DisruptionReason {

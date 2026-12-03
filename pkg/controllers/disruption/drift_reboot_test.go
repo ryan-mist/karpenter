@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -40,6 +41,7 @@ import (
 	nodeclaimdisruption "sigs.k8s.io/karpenter/pkg/controllers/nodeclaim/disruption"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
@@ -126,6 +128,20 @@ func computeCommands(method disruption.Method) ([]disruption.Command, error) {
 	candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, method.ShouldDisrupt, method.Class(), queue)
 	Expect(err).ToNot(HaveOccurred())
 	return method.ComputeCommands(ctx, budgets, candidates...)
+}
+
+// computeCommandsInOrder runs the method directly on the candidates, with the ones first matches ahead of the rest, so
+// the order the method sees them in is fixed.
+func computeCommandsInOrder(method disruption.Method, first func(*disruption.Candidate) bool) []disruption.Command {
+	GinkgoHelper()
+	budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, method.Reason())
+	Expect(err).ToNot(HaveOccurred())
+	candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, env.Clock, cloudProvider, method.ShouldDisrupt, method.Class(), queue)
+	Expect(err).ToNot(HaveOccurred())
+	head, tail := lo.FilterReject(candidates, func(c *disruption.Candidate, _ int) bool { return first(c) })
+	cmds, err := method.ComputeCommands(ctx, budgets, append(head, tail...)...)
+	Expect(err).ToNot(HaveOccurred())
+	return cmds
 }
 
 // driftedEarlier moves the NodeClaim's Drifted transition an hour back, so Drift evaluates it first.
@@ -536,6 +552,58 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(queue.GetCommands()).To(BeEmpty())
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
+	It("should still reboot candidates behind replace-only ones at the node limit without terminate-first", func() {
+		nodePool.Spec.Replicas = new(int64(4))
+		nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("4")}
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(4, nodePool)
+		replaced := sets.New(nodeClaims[0].Name, nodeClaims[1].Name)
+		for _, nc := range nodeClaims {
+			cloudProvider.DriftStatuses[nc.Name] = lo.Ternary(replaced.Has(nc.Name),
+				cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}, rebootDriftStatus)
+		}
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		cloudProvider.GetDriftStatusCalls = nil
+
+		cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil),
+			func(c *disruption.Candidate) bool { return replaced.Has(c.NodeClaim.Name) })
+
+		Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(4))
+		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[2].Name, nodeClaims[3].Name))
+		Expect(cmds).To(HaveLen(2))
+		for _, cmd := range cmds {
+			Expect(cmd.Reboot).To(BeTrue())
+		}
+	})
+	DescribeTable("should bound the provider calls when every candidate is replaced",
+		func(limit int64, terminateFirst bool, wantCalls int, wantCmds int) {
+			if terminateFirst {
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
+			}
+			nodePool.Spec.Replicas = new(int64(6))
+			nodePool.Spec.Limits = v1.Limits{resources.Node: *resource.NewQuantity(limit, resource.DecimalSI)}
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+			nodeClaims, nodes := driftedNodeClaimsAndNodes(6, nodePool)
+			for _, nc := range nodeClaims {
+				cloudProvider.DriftStatuses[nc.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
+			}
+			applyAndInitialize(nodePool, nodeClaims, nodes)
+			cloudProvider.GetDriftStatusCalls = nil
+
+			cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil),
+				func(*disruption.Candidate) bool { return false })
+
+			Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(wantCalls))
+			Expect(cmds).To(HaveLen(wantCmds))
+			Expect(rebootingNodeClaims()).To(BeEmpty())
+		},
+		// The replacements can only be reported blocked, so they don't count toward the asks, but the calls stop at
+		// twice the budget.
+		Entry("at the node limit", int64(6), false, 4, 0),
+		// Below the limit, or with terminate-first, the replacements can be acted on, so each answer counts.
+		Entry("below the node limit", int64(8), false, 2, 2),
+		Entry("at the node limit with terminate-first", int64(6), true, 2, 2),
+	)
 	It("should skip candidates whose drift status errors, is in progress, is NoOp or is invalid", func() {
 		nodePool.Spec.Replicas = new(int64(6))
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(6, nodePool)
