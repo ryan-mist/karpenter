@@ -45,8 +45,8 @@ type InPlaceDriftHarness interface {
 }
 
 // CheckInPlaceDrift checks the GetDriftStatus rules for an in-place operation the provider started:
-//   - while the node reboots, it returns an error
-//   - after the node re-initializes and before the outcome is confirmed, it returns an error
+//   - while the node reboots, it returns a *DriftOperationInProgressError
+//   - after the node re-initializes and before the outcome is confirmed, it returns a *DriftOperationInProgressError
 //   - once the operation has failed toward the current target and the node is back, it returns ReplaceNode
 //
 // It returns an error for each rule the provider breaks, or for a harness step that fails.
@@ -62,12 +62,12 @@ func CheckInPlaceDrift(ctx context.Context, h InPlaceDriftHarness) error {
 	if err := h.StartReboot(ctx, nodeClaim); err != nil {
 		return fmt.Errorf("starting the reboot, %w", err)
 	}
-	errs = append(errs, expectError(ctx, cp, nodeClaim, "while the node reboots"))
+	errs = append(errs, expectInProgress(ctx, cp, nodeClaim, "while the node reboots"))
 	setReinitialized(nodeClaim)
 	if err := h.FinishReboot(ctx, nodeClaim); err != nil {
 		return fmt.Errorf("finishing the reboot, %w", err)
 	}
-	errs = append(errs, expectError(ctx, cp, nodeClaim, "after the node re-initializes, before the outcome is confirmed"))
+	errs = append(errs, expectInProgress(ctx, cp, nodeClaim, "after the node re-initializes, before the outcome is confirmed"))
 
 	nodeClaim, err = drifted(ctx, h)
 	if err != nil {
@@ -106,12 +106,15 @@ func drifted(ctx context.Context, h InPlaceDriftHarness) (*v1.NodeClaim, error) 
 	return nodeClaim, nil
 }
 
-func expectError(ctx context.Context, cp cloudprovider.CloudProvider, nodeClaim *v1.NodeClaim, stage string) error {
+func expectInProgress(ctx context.Context, cp cloudprovider.CloudProvider, nodeClaim *v1.NodeClaim, stage string) error {
 	status, err := cp.GetDriftStatus(ctx, nodeClaim)
-	if err != nil {
+	if cloudprovider.IsDriftOperationInProgressError(err) {
 		return nil
 	}
-	return fmt.Errorf("%s: returned %+v, want an error", stage, status)
+	if err != nil {
+		return fmt.Errorf("%s: returned a plain error, want a DriftOperationInProgressError, %w", stage, err)
+	}
+	return fmt.Errorf("%s: returned %+v, want a DriftOperationInProgressError", stage, status)
 }
 
 // setRebooting sets the conditions core writes when it commits a drift reboot.

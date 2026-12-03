@@ -234,23 +234,30 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		Expect(rebootingNodeClaims()).To(BeEmpty())
 		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
 	})
-	It("should skip a candidate whose drift status errors and move on to the next one", func() {
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
-		// The first candidate drifted earlier, so it's evaluated first.
-		Expect(nodeClaims[0].StatusConditions().Clear(v1.ConditionTypeDrifted)).To(Succeed())
-		nodeClaims[0].StatusConditions(status.WithClock(clocktesting.NewFakeClock(env.Clock.Now().Add(-time.Hour)))).SetTrueWithReason(
-			v1.ConditionTypeDrifted, string(amiDrift), string(amiDrift))
-		cloudProvider.DriftStatusErrors[nodeClaims[0].Name] = fmt.Errorf("in-place operation is unresolved")
-		cloudProvider.DriftStatuses[nodeClaims[1].Name] = rebootDriftStatus
-		applyAndInitialize(nodePool, nodeClaims, nodes)
+	DescribeTable("should skip a candidate whose drift status errors and move on to the next one",
+		func(inProgress bool) {
+			nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
+			// The first candidate drifted earlier, so it's evaluated first.
+			driftedEarlier(nodeClaims[0])
+			if inProgress {
+				cloudProvider.DriftOperationsInProgress.Insert(nodeClaims[0].Name)
+			} else {
+				cloudProvider.DriftStatusErrors[nodeClaims[0].Name] = fmt.Errorf("cloud API is unavailable")
+			}
+			cloudProvider.DriftStatuses[nodeClaims[1].Name] = rebootDriftStatus
+			applyAndInitialize(nodePool, nodeClaims, nodes)
 
-		ExpectSingletonReconciled(ctx, disruptionController)
+			ExpectSingletonReconciled(ctx, disruptionController)
 
-		Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(nodeClaims[0].Name))
-		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[1].Name))
-		Expect(queue.GetCommands()).To(BeEmpty())
-		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
-	})
+			Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(nodeClaims[0].Name))
+			Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[1].Name))
+			Expect(queue.GetCommands()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+			Expect(ExpectExists(ctx, env.Client, nodeClaims[0]).StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+		},
+		Entry("an in-place operation in progress", true),
+		Entry("a plain error", false),
+	)
 	DescribeTable("should skip a candidate the provider doesn't consider drifted",
 		func(driftStatus cloudprovider.DriftStatus) {
 			nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
@@ -529,16 +536,19 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(queue.GetCommands()).To(BeEmpty())
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
-	It("should skip candidates whose drift status errors or is NoOp", func() {
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
-		cloudProvider.DriftStatusErrors[nodeClaims[0].Name] = fmt.Errorf("in-place operation is unresolved")
-		cloudProvider.DriftStatuses[nodeClaims[1].Name] = cloudprovider.NotDrifted
-		cloudProvider.DriftStatuses[nodeClaims[2].Name] = rebootDriftStatus
+	It("should skip candidates whose drift status errors, is in progress or is NoOp", func() {
+		nodePool.Spec.Replicas = new(int64(4))
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(4, nodePool)
+		cloudProvider.DriftStatusErrors[nodeClaims[0].Name] = fmt.Errorf("cloud API is unavailable")
+		cloudProvider.DriftOperationsInProgress.Insert(nodeClaims[1].Name)
+		cloudProvider.DriftStatuses[nodeClaims[2].Name] = cloudprovider.NotDrifted
+		cloudProvider.DriftStatuses[nodeClaims[3].Name] = rebootDriftStatus
 		applyAndInitialize(nodePool, nodeClaims, nodes)
 
 		ExpectSingletonReconciled(ctx, disruptionController)
 
-		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[2].Name))
+		Expect(cloudProvider.GetDriftStatusCalls).To(ContainElements(nodeClaims[0].Name, nodeClaims[1].Name))
+		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[3].Name))
 		Expect(queue.GetCommands()).To(BeEmpty())
 	})
 	It("should spend on replacements only the budget reboots leave", func() {

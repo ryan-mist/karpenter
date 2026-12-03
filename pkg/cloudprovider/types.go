@@ -176,10 +176,11 @@ type CloudProvider interface {
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
 	// and how core should resolve it. Providers that do not support in-place remediation never return RebootNode.
 	// A provider that resolves drift in place must follow these rules for an in-place operation it started:
-	//   - until it can confirm the operation's outcome, it returns an error, never RebootNode or NoOp. This holds while
-	//     the node reboots and after it re-initializes, since a RebootNode answer then would commit a second reboot
-	//     and a NoOp would clear the Drifted condition before the outcome is known. Core skips the NodeClaim and keeps
-	//     its Drifted condition while GetDriftStatus errors.
+	//   - until it can confirm the operation's outcome, it returns a *DriftOperationInProgressError, not a plain error
+	//     and never RebootNode or NoOp. This holds while the node reboots and after it re-initializes, since a
+	//     RebootNode answer then would commit a second reboot and a NoOp would clear the Drifted condition before the
+	//     outcome is known. Core skips the NodeClaim and keeps its Drifted condition while GetDriftStatus returns any
+	//     error, but treats a plain error as a failure.
 	//   - once the operation has failed toward the current target, it returns ReplaceNode, so a failed attempt is never
 	//     retried in place.
 	//   - once the operation is confirmed to have succeeded, it returns NoOp, or RebootNode only toward a newer target.
@@ -946,6 +947,31 @@ func IsNodeRebootFailedError(err error) bool {
 	}
 	var rebootErr *NodeRebootFailedError
 	return errors.As(err, &rebootErr)
+}
+
+// DriftOperationInProgressError is returned by GetDriftStatus while the provider can't yet confirm the outcome of an
+// in-place operation it started to resolve the NodeClaim's drift, during the reboot and after it. Karpenter keeps the
+// NodeClaim's drift state as it is, doesn't commit another disruption for it, and checks it again after a fixed delay
+// without treating it as a failure. The provider must stop returning it once the outcome is known: no drift once the
+// change is confirmed, ReplaceNode once the operation failed or exceeded a provider-defined deadline.
+type DriftOperationInProgressError struct {
+	error
+}
+
+func NewDriftOperationInProgressError(err error) *DriftOperationInProgressError {
+	return &DriftOperationInProgressError{error: err}
+}
+
+func (e *DriftOperationInProgressError) Unwrap() error {
+	return e.error
+}
+
+func IsDriftOperationInProgressError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var inProgressErr *DriftOperationInProgressError
+	return errors.As(err, &inProgressErr)
 }
 
 // InsufficientCapacityError is an error type returned by CloudProviders when a launch fails due to a lack of capacity from NodeClaim requirements

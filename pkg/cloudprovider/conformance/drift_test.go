@@ -36,13 +36,21 @@ func TestConformance(t *testing.T) {
 	RunSpecs(t, "CloudProvider Conformance")
 }
 
+var errPlain = errors.New("cloud API is unavailable")
+
 var rebootStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "AMIDrift"}
 
-// fakeHarness drives the fake provider through an in-place drift resolution. Each stage's status is what the fake
-// returns from GetDriftStatus at that stage; nil means it returns an error.
+// answer is what the fake returns from GetDriftStatus at a stage: err if set, status otherwise.
+type answer struct {
+	status cloudprovider.DriftStatus
+	err    error
+}
+
+// fakeHarness drives the fake provider through an in-place drift resolution. Each stage's answer is what the fake
+// returns from GetDriftStatus at that stage; nil means it returns a *DriftOperationInProgressError.
 type fakeHarness struct {
 	cp                                *fake.CloudProvider
-	rebooting, reinitialized, failure *cloudprovider.DriftStatus
+	rebooting, reinitialized, failure *answer
 }
 
 func (h *fakeHarness) CloudProvider() cloudprovider.CloudProvider { return h.cp }
@@ -50,7 +58,7 @@ func (h *fakeHarness) CloudProvider() cloudprovider.CloudProvider { return h.cp 
 func (h *fakeHarness) DriftedNodeClaim(context.Context) (*v1.NodeClaim, error) {
 	nodeClaim := test.NodeClaim()
 	nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeLaunched)
-	h.answer(nodeClaim, &rebootStatus)
+	h.answer(nodeClaim, &answer{status: rebootStatus})
 	return nodeClaim, nil
 }
 
@@ -69,14 +77,18 @@ func (h *fakeHarness) FailReboot(_ context.Context, nodeClaim *v1.NodeClaim) err
 	return nil
 }
 
-func (h *fakeHarness) answer(nodeClaim *v1.NodeClaim, status *cloudprovider.DriftStatus) {
+func (h *fakeHarness) answer(nodeClaim *v1.NodeClaim, a *answer) {
 	delete(h.cp.DriftStatuses, nodeClaim.Name)
 	delete(h.cp.DriftStatusErrors, nodeClaim.Name)
-	if status == nil {
-		h.cp.DriftStatusErrors[nodeClaim.Name] = errors.New("in-place operation is unresolved")
-		return
+	h.cp.DriftOperationsInProgress.Delete(nodeClaim.Name)
+	switch {
+	case a == nil:
+		h.cp.DriftOperationsInProgress.Insert(nodeClaim.Name)
+	case a.err != nil:
+		h.cp.DriftStatusErrors[nodeClaim.Name] = a.err
+	default:
+		h.cp.DriftStatuses[nodeClaim.Name] = a.status
 	}
-	h.cp.DriftStatuses[nodeClaim.Name] = *status
 }
 
 var _ = Describe("CheckInPlaceDrift", func() {
@@ -85,10 +97,10 @@ var _ = Describe("CheckInPlaceDrift", func() {
 
 	BeforeEach(func() {
 		ctx = context.Background()
-		// A conforming provider: errors until the outcome is known, then replaces after a failure.
+		// A conforming provider: in progress until the outcome is known, then replaces after a failure.
 		harness = &fakeHarness{
 			cp:      fake.NewCloudProvider(),
-			failure: &cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"},
+			failure: &answer{status: cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}},
 		}
 	})
 
@@ -96,7 +108,7 @@ var _ = Describe("CheckInPlaceDrift", func() {
 		Expect(conformance.CheckInPlaceDrift(ctx, harness)).To(Succeed())
 	})
 	It("should pass a provider that replaces after a failure with only a reason", func() {
-		harness.failure = &cloudprovider.DriftStatus{Reason: "AMIDrift"}
+		harness.failure = &answer{status: cloudprovider.DriftStatus{Reason: "AMIDrift"}}
 		Expect(conformance.CheckInPlaceDrift(ctx, harness)).To(Succeed())
 	})
 	DescribeTable("should report a provider that breaks a rule",
@@ -104,13 +116,16 @@ var _ = Describe("CheckInPlaceDrift", func() {
 			configure(harness)
 			Expect(conformance.CheckInPlaceDrift(ctx, harness)).To(MatchError(ContainSubstring(errorSubstring)))
 		},
-		Entry("RebootNode while the node reboots", func(h *fakeHarness) { h.rebooting = &rebootStatus }, "while the node reboots"),
-		Entry("NoOp while the node reboots", func(h *fakeHarness) { h.rebooting = &cloudprovider.NotDrifted }, "while the node reboots"),
-		Entry("RebootNode after the node re-initializes", func(h *fakeHarness) { h.reinitialized = &rebootStatus }, "after the node re-initializes"),
-		Entry("NoOp after the node re-initializes", func(h *fakeHarness) { h.reinitialized = &cloudprovider.NotDrifted }, "after the node re-initializes"),
-		Entry("RebootNode after a failure", func(h *fakeHarness) { h.failure = &rebootStatus }, "after the in-place operation failed"),
-		Entry("NoOp after a failure", func(h *fakeHarness) { h.failure = &cloudprovider.NotDrifted }, "after the in-place operation failed"),
-		Entry("an error after a failure", func(h *fakeHarness) { h.failure = nil }, "after the in-place operation failed"),
+		Entry("RebootNode while the node reboots", func(h *fakeHarness) { h.rebooting = &answer{status: rebootStatus} }, "while the node reboots"),
+		Entry("NoOp while the node reboots", func(h *fakeHarness) { h.rebooting = &answer{status: cloudprovider.NotDrifted} }, "while the node reboots"),
+		Entry("a plain error while the node reboots", func(h *fakeHarness) { h.rebooting = &answer{err: errPlain} }, "while the node reboots: returned a plain error"),
+		Entry("RebootNode after the node re-initializes", func(h *fakeHarness) { h.reinitialized = &answer{status: rebootStatus} }, "after the node re-initializes"),
+		Entry("NoOp after the node re-initializes", func(h *fakeHarness) { h.reinitialized = &answer{status: cloudprovider.NotDrifted} }, "after the node re-initializes"),
+		Entry("a plain error after the node re-initializes", func(h *fakeHarness) { h.reinitialized = &answer{err: errPlain} }, "after the node re-initializes, before the outcome is confirmed: returned a plain error"),
+		Entry("RebootNode after a failure", func(h *fakeHarness) { h.failure = &answer{status: rebootStatus} }, "after the in-place operation failed"),
+		Entry("NoOp after a failure", func(h *fakeHarness) { h.failure = &answer{status: cloudprovider.NotDrifted} }, "after the in-place operation failed"),
+		Entry("in progress after a failure", func(h *fakeHarness) { h.failure = nil }, "after the in-place operation failed"),
+		Entry("a plain error after a failure", func(h *fakeHarness) { h.failure = &answer{err: errPlain} }, "after the in-place operation failed"),
 	)
 	It("should report a provider that doesn't resolve the drift in place to begin with", func() {
 		notInPlace := &replacingHarness{fakeHarness: harness}
@@ -125,6 +140,6 @@ type replacingHarness struct {
 
 func (h *replacingHarness) DriftedNodeClaim(ctx context.Context) (*v1.NodeClaim, error) {
 	nodeClaim, err := h.fakeHarness.DriftedNodeClaim(ctx)
-	h.answer(nodeClaim, &cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"})
+	h.answer(nodeClaim, &answer{status: cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}})
 	return nodeClaim, err
 }
