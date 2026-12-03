@@ -76,7 +76,9 @@ const (
 // DriftStatus is a CloudProvider's answer to whether, why and how a NodeClaim drifted.
 type DriftStatus struct {
 	// Action is NoOp when the NodeClaim has not drifted, ReplaceNode to replace it, or RebootNode when the provider
-	// resolves the drift in place through the reboot lifecycle. An empty Action with a Reason means ReplaceNode.
+	// resolves the drift in place through the reboot lifecycle. An empty Action with a Reason means ReplaceNode, as a
+	// drift reason meant under IsDrifted, so a provider that only sets Reason gets drifted NodeClaims replaced instead
+	// of silently never drifting.
 	Action DisruptionAction
 	// Reason is written as the Drifted condition reason. It is required for RebootNode and ReplaceNode.
 	Reason DriftReason
@@ -184,7 +186,6 @@ type CloudProvider interface {
 	//   - once the operation has failed toward the current target, it returns ReplaceNode, so a failed attempt is never
 	//     retried in place.
 	//   - once the operation is confirmed to have succeeded, it returns NoOp, or RebootNode only toward a newer target.
-	// The conformance package checks these rules against a provider.
 	// Core reads the status through DriftStatus.Normalize. A status it rejects is logged as an error and ignored: core
 	// keeps the Drifted condition as it is and doesn't disrupt the NodeClaim for drift until the provider returns a
 	// valid status.
