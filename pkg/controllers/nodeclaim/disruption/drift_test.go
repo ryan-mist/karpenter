@@ -21,14 +21,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/imdario/mergo"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -117,9 +120,53 @@ var _ = Describe("Drift", func() {
 		Entry("ReplaceNode is drift", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, "AMIDrift"),
 		Entry("a reason without an action is drift", cloudprovider.DriftStatus{Reason: "AMIDrift"}, "AMIDrift"),
 		Entry("NoOp is not drift", cloudprovider.DriftStatus{Action: cloudprovider.NoOp, Reason: "AMIDrift"}, ""),
-		Entry("an action without a reason is not drift", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}, ""),
-		Entry("an unknown action is not drift", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, ""),
 	)
+	DescribeTable("should keep the drift state as it is when the cloud provider drift status is invalid",
+		func(driftStatus cloudprovider.DriftStatus, drifted bool) {
+			if drifted {
+				nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
+			}
+			cp.DriftStatuses[nodeClaim.Name] = driftStatus
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+			result := ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+			Expect(result.RequeueAfter).To(Equal(5 * time.Minute))
+
+			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			if !drifted {
+				Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
+				return
+			}
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("AMIDrift"))
+		},
+		Entry("RebootNode without a reason, drifted", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}, true),
+		Entry("ReplaceNode without a reason, drifted", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode}, true),
+		Entry("an unknown action, drifted", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, true),
+		Entry("an unknown action, not drifted", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, false),
+	)
+	It("should log an invalid cloud provider drift status as an error once per NodeClaim", func() {
+		var lines []string
+		logCtx := log.IntoContext(ctx, funcr.NewJSON(func(obj string) { lines = append(lines, obj) }, funcr.Options{Verbosity: 1}))
+		errorLines := func() int {
+			return lo.CountBy(lines, func(l string) bool {
+				return strings.Contains(l, "ignoring invalid cloud provider drift status") && strings.Contains(l, `"error":`)
+			})
+		}
+		nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
+		cp.DriftStatuses[nodeClaim.Name] = cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+
+		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		Expect(errorLines()).To(Equal(1))
+		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		Expect(errorLines()).To(Equal(1))
+
+		// A different invalid status is reported again.
+		cp.DriftStatuses[nodeClaim.Name] = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}
+		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		Expect(errorLines()).To(Equal(2))
+	})
 	DescribeTable("should keep the drift state as it is while an in-place operation is in progress",
 		func(drifted bool) {
 			if drifted {

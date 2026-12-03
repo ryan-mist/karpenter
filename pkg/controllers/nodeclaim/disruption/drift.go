@@ -18,6 +18,7 @@ package disruption
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -47,11 +48,19 @@ const (
 // can't yet confirm the outcome of the in-place operation it started to resolve the drift.
 const driftOperationInProgressRequeue = time.Minute
 
+// invalidDriftStatusError is a cloud provider drift status that DriftStatus.Normalize rejects.
+type invalidDriftStatusError struct {
+	error
+}
+
 // Drift is a nodeclaim sub-controller that adds or removes status conditions on drifted nodeclaims
 type Drift struct {
 	clock                          clock.Clock
 	cloudProvider                  cloudprovider.CloudProvider
 	instanceTypeNotFoundCheckCache *cache.Cache
+	// invalidDriftStatusLogCache holds the NodeClaims whose invalid drift status was already logged as an error, keyed
+	// by UID and error, so each one is reported at error level at most once a day rather than on every drift check.
+	invalidDriftStatusLogCache *cache.Cache
 }
 
 func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim *v1.NodeClaim) (reconcile.Result, error) {
@@ -72,6 +81,12 @@ func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 	if cloudprovider.IsDriftOperationInProgressError(err) {
 		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info("keeping drift status condition, in-place operation in progress")
 		return reconcile.Result{RequeueAfter: driftOperationInProgressRequeue}, nil
+	}
+	// The provider returned a status core can't act on. Clearing the condition would hide drift the provider may still
+	// report once it fixes the status, so the drift state stays as it is and disruption skips the NodeClaim meanwhile.
+	if invalidErr := (*invalidDriftStatusError)(nil); errors.As(err, &invalidErr) {
+		d.logInvalidDriftStatus(ctx, nodeClaim, invalidErr)
+		return reconcile.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
 	if err != nil {
 		return reconcile.Result{}, cloudprovider.IgnoreNodeClaimNotFoundError(fmt.Errorf("getting drift, %w", err))
@@ -123,15 +138,25 @@ func (d *Drift) isDrifted(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 	}
 	driftStatus, err = driftStatus.Normalize()
 	if err != nil {
-		// An invalid status is not drift. Returning the error would keep a stale Drifted condition, which disruption would
-		// then skip on every pass. The error is logged on every drift check until the provider fixes the status.
-		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim)).Error(err, "ignoring invalid cloud provider drift status")
-		return "", nil
+		return "", &invalidDriftStatusError{error: err}
 	}
 	if !driftStatus.Drifted() {
 		return "", nil
 	}
 	return driftStatus.Reason, nil
+}
+
+// logInvalidDriftStatus logs an invalid drift status at error level the first time it's seen for the NodeClaim, and
+// at V(1) after that.
+func (d *Drift) logInvalidDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim, err error) {
+	logger := log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim))
+	key := fmt.Sprintf("%s/%s", nodeClaim.UID, err)
+	if _, logged := d.invalidDriftStatusLogCache.Get(key); logged {
+		logger.V(1).Info(fmt.Sprintf("ignoring invalid cloud provider drift status, %s", err))
+		return
+	}
+	d.invalidDriftStatusLogCache.SetDefault(key, nil)
+	logger.Error(err, "ignoring invalid cloud provider drift status")
 }
 
 // InstanceType Offerings should return the full list of allowed instance types, even if they're temporarily
