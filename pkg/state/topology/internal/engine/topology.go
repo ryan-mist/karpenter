@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package scheduling
+package engine
 
 import (
 	"context"
@@ -29,8 +29,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -45,8 +43,10 @@ import (
 )
 
 type Topology struct {
-	kubeClient       client.Client
-	preferencePolicy PreferencePolicy
+	kubeClient client.Client
+	// ignorePreferences ignores preferred pod (anti-)affinity terms and ScheduleAnyway topology spread constraints. It
+	// is the scheduler's PreferencePolicyIgnore.
+	ignorePreferences bool
 	// Both the topologyGroups and inverseTopologies are maps of the hash from TopologyGroup.Hash() to the topology group
 	// itself. This is used to allow us to store one topology group that tracks the topology of many pods instead of
 	// having a 1<->1 mapping between topology groups and pods owned/selected by that group.
@@ -73,11 +73,11 @@ func NewTopology(
 	nodePools []*v1.NodePool,
 	instanceTypes map[string][]*cloudprovider.InstanceType,
 	pods []*corev1.Pod,
-	opts ...Options,
+	ignorePreferences bool,
 ) (*Topology, error) {
 	t := &Topology{
 		kubeClient:            kubeClient,
-		preferencePolicy:      option.Resolve(opts...).preferencePolicy,
+		ignorePreferences:     ignorePreferences,
 		cluster:               cluster,
 		stateNodes:            stateNodes,
 		domainGroups:          buildDomainGroups(nodePools, instanceTypes),
@@ -164,8 +164,8 @@ func (t *Topology) Update(ctx context.Context, p *corev1.Pod) error {
 		topology.RemoveOwner(p.UID)
 	}
 
-	if (t.preferencePolicy == PreferencePolicyIgnore && pod.HasRequiredPodAntiAffinity(p)) ||
-		(t.preferencePolicy == PreferencePolicyRespect && pod.HasPodAntiAffinity(p)) {
+	if (t.ignorePreferences && pod.HasRequiredPodAntiAffinity(p)) ||
+		(!t.ignorePreferences && pod.HasPodAntiAffinity(p)) {
 		if err := t.updateInverseAntiAffinity(ctx, p, nil); err != nil {
 			return fmt.Errorf("updating inverse anti-affinities, %w", err)
 		}
@@ -363,7 +363,7 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 	// simultaneously)
 	var pods []corev1.Pod
 	for _, ns := range tg.namespaces.UnsortedList() {
-		if err := t.kubeClient.List(ctx, podList, TopologyListOptions(ns, tg.rawSelector)); err != nil {
+		if err := t.kubeClient.List(ctx, podList, pod.TopologyListOptions(ns, tg.rawSelector)); err != nil {
 			return fmt.Errorf("listing pods, %w", err)
 		}
 		pods = append(pods, podList.Items...)
@@ -400,7 +400,7 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 	var previousNodeRequirements scheduling.Requirements
 
 	for i, p := range pods {
-		if IgnoredForTopology(&pods[i]) {
+		if pod.IgnoredForTopology(&pods[i]) {
 			continue
 		}
 		// pod is excluded for counting purposes
@@ -459,7 +459,7 @@ func (t *Topology) countDomains(ctx context.Context, tg *TopologyGroup) error {
 func (t *Topology) newForTopologies(p *corev1.Pod) []*TopologyGroup {
 	var topologyGroups []*TopologyGroup
 	for _, tsc := range p.Spec.TopologySpreadConstraints {
-		if t.preferencePolicy == PreferencePolicyIgnore && tsc.WhenUnsatisfiable != corev1.DoNotSchedule {
+		if t.ignorePreferences && tsc.WhenUnsatisfiable != corev1.DoNotSchedule {
 			continue
 		}
 		// tsc.LabelSelector points into the pod spec, which may be shared (e.g. across virtual pods) and is re-read on
@@ -505,7 +505,7 @@ func (t *Topology) newForAffinities(ctx context.Context, p *corev1.Pod) ([]*Topo
 	// include both soft and hard affinity terms
 	if p.Spec.Affinity.PodAffinity != nil {
 		affinityTerms[TopologyTypePodAffinity] = append(affinityTerms[TopologyTypePodAffinity], p.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution...)
-		if t.preferencePolicy == PreferencePolicyRespect {
+		if !t.ignorePreferences {
 			for _, term := range p.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
 				affinityTerms[TopologyTypePodAffinity] = append(affinityTerms[TopologyTypePodAffinity], term.PodAffinityTerm)
 			}
@@ -515,7 +515,7 @@ func (t *Topology) newForAffinities(ctx context.Context, p *corev1.Pod) ([]*Topo
 	// include both soft and hard antiaffinity terms
 	if p.Spec.Affinity.PodAntiAffinity != nil {
 		affinityTerms[TopologyTypePodAntiAffinity] = append(affinityTerms[TopologyTypePodAntiAffinity], p.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution...)
-		if t.preferencePolicy == PreferencePolicyRespect {
+		if !t.ignorePreferences {
 			for _, term := range p.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
 				affinityTerms[TopologyTypePodAntiAffinity] = append(affinityTerms[TopologyTypePodAntiAffinity], term.PodAffinityTerm)
 			}
@@ -575,46 +575,4 @@ func (t *Topology) getMatchingTopologies(p *corev1.Pod, taints []corev1.Taint, r
 		}
 	}
 	return matchingTopologies
-}
-
-func TopologyListOptions(namespace string, labelSelector *metav1.LabelSelector) *client.ListOptions {
-	selector := labels.Everything()
-	if labelSelector == nil {
-		return &client.ListOptions{Namespace: namespace, LabelSelector: selector}
-	}
-	for key, value := range labelSelector.MatchLabels {
-		requirement, err := labels.NewRequirement(key, selection.Equals, []string{value})
-		if err != nil {
-			return &client.ListOptions{Namespace: namespace, LabelSelector: labels.Nothing()}
-		}
-		selector = selector.Add(*requirement)
-	}
-	for _, expression := range labelSelector.MatchExpressions {
-		requirement, err := labels.NewRequirement(expression.Key, mapOperator(expression.Operator), expression.Values)
-		if err != nil {
-			return &client.ListOptions{Namespace: namespace, LabelSelector: labels.Nothing()}
-		}
-		selector = selector.Add(*requirement)
-	}
-	return &client.ListOptions{Namespace: namespace, LabelSelector: selector}
-}
-
-func mapOperator(operator metav1.LabelSelectorOperator) selection.Operator {
-	switch operator {
-	case metav1.LabelSelectorOpIn:
-		return selection.In
-	case metav1.LabelSelectorOpNotIn:
-		return selection.NotIn
-	case metav1.LabelSelectorOpExists:
-		return selection.Exists
-	case metav1.LabelSelectorOpDoesNotExist:
-		return selection.DoesNotExist
-	}
-	// this shouldn't occur as we cover all valid cases of LabelSelectorOperator that the API allows.  If it still
-	// does occur somehow we'll panic just later when the requirement throws an error.,
-	return ""
-}
-
-func IgnoredForTopology(p *corev1.Pod) bool {
-	return !pod.IsScheduled(p) || pod.IsTerminal(p) || pod.IsTerminating(p)
 }

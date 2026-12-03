@@ -48,6 +48,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -67,7 +68,7 @@ type ScenarioFixture struct {
 	cluster       *state.Cluster
 	nodePools     []*v1.NodePool
 	itsByNP       map[string][]*cloudprovider.InstanceType
-	topology      *scheduling.Topology
+	topology      topologystate.Simulation
 	stateNodes    []*state.StateNode
 	daemonSetPods []*corev1.Pod
 	recorder      events.Recorder
@@ -184,11 +185,12 @@ func buildScenario(tb testing.TB, s Scenario) *ScenarioFixture {
 	for _, np := range nodePools {
 		itsByNP[np.Name] = instanceTypes
 	}
-	topology, err := scheduling.NewTopology(ctx, c, cl, nil, nodePools, itsByNP, makeDiversePods(s.Nodes*s.PodsPerNode))
+	stateNodes := benchStateNodes(s.Nodes, nodePools)
+	// The topology registers the state nodes' hostnames (NewExistingNode used to), so it is built over them.
+	topology, err := scheduling.NewTopology(ctx, topologystate.NewState(clk, c, cl), stateNodes, nodePools, itsByNP, makeDiversePods(s.Nodes*s.PodsPerNode))
 	if err != nil {
 		tb.Fatalf("creating topology: %s", err)
 	}
-	stateNodes := benchStateNodes(s.Nodes, nodePools)
 	daemonSetPods := benchDaemonSetPods(s.DaemonSets)
 
 	f := &ScenarioFixture{

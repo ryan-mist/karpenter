@@ -48,6 +48,7 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 	"sigs.k8s.io/karpenter/pkg/state/prediction"
+	"sigs.k8s.io/karpenter/pkg/state/topology"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -94,13 +95,20 @@ type Provisioner struct {
 	deviceAllocationController *deviceallocation.Controller
 	virtualPodCache            *virtualpods.Cache
 	predictionStore            *prediction.Store
+	topology                   *topology.State
 }
 
 func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
 	cloudProvider cloudprovider.CloudProvider, cluster *state.Cluster,
 	clock clock.Clock, deviceAllocationController *deviceallocation.Controller, virtualPodCache *virtualpods.Cache,
 	predictionStore *prediction.Store,
+	topologyState *topology.State,
 ) *Provisioner {
+	// nil is for tests only: it builds a State over the provisioner's own client and cluster. Production callers pass the
+	// one State that NewControllers builds.
+	if topologyState == nil {
+		topologyState = topology.NewState(clock, kubeClient, cluster)
+	}
 	p := &Provisioner{
 		batcher:                    NewBatcher[types.UID](clock),
 		cloudProvider:              cloudProvider,
@@ -113,6 +121,7 @@ func NewProvisioner(kubeClient client.Client, recorder events.Recorder,
 		deviceAllocationController: deviceAllocationController,
 		virtualPodCache:            virtualPodCache,
 		predictionStore:            predictionStore,
+		topology:                   topologyState,
 	}
 	return p
 }
@@ -343,7 +352,7 @@ func (p *Provisioner) NewScheduler(
 
 	// Inject cluster-level default topology spread constraints (from --scheduler-config) into the scheduling-time pod
 	// copies for any pod that declares none of its own, mirroring kube-scheduler's PodTopologySpread plugin. This is
-	// done here, once at ingestion (before the first topology.Update), so all downstream machinery - TopologyGroup
+	// done here, once at ingestion (before the first topology Refresh), so all downstream machinery - TopologyGroup
 	// synthesis, ScheduleAnyway relaxation, and consolidation - flows through the existing per-pod path with no new
 	// logic. The injected constraints exist only on these scheduling-time copies and are never written back to the API
 	// server.
@@ -351,7 +360,7 @@ func (p *Provisioner) NewScheduler(
 
 	// Calculate cluster topology, if a context error occurs, it is wrapped and returned
 	stopTopologyTimer := metrics.Measure(scheduler.TopologyBuildDurationSeconds, map[string]string{scheduler.ControllerLabel: injection.GetControllerName(ctx)})
-	topology, err := scheduler.NewTopology(ctx, p.kubeClient, p.cluster, stateNodes, nodePools, instanceTypes, pods, opts...)
+	topo, err := scheduler.NewTopology(ctx, p.topology, stateNodes, nodePools, instanceTypes, pods, opts...)
 	stopTopologyTimer()
 	if err != nil {
 		return nil, fmt.Errorf("tracking topology counts, %w", err)
@@ -379,7 +388,7 @@ func (p *Provisioner) NewScheduler(
 
 	predictionStore := lo.Ternary(options.FromContext(ctx).FeatureGates.PredictionEnabled, p.predictionStore, nil)
 	// Pass volumeReqs to scheduler - added to nodeRequirements for NodeClaim zone selection
-	return scheduler.NewScheduler(ctx, p.kubeClient, nodePools, p.cluster, stateNodes, topology, instanceTypes, daemonSetPods, p.recorder, p.clock, volumeReqs, allocator, deletingPodUIDs, predictionStore, opts...), nil
+	return scheduler.NewScheduler(ctx, p.kubeClient, nodePools, p.cluster, stateNodes, topo, instanceTypes, daemonSetPods, p.recorder, p.clock, volumeReqs, allocator, deletingPodUIDs, predictionStore, opts...), nil
 }
 
 func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
