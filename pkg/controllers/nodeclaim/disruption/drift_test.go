@@ -120,9 +120,41 @@ var _ = Describe("Drift", func() {
 		Entry("an action without a reason is not drift", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}, ""),
 		Entry("an unknown action is not drift", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, ""),
 	)
-	It("should keep the Drifted condition while the cloud provider can't answer", func() {
+	DescribeTable("should keep the drift state as it is while an in-place operation is in progress",
+		func(drifted bool) {
+			if drifted {
+				nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
+			}
+			cp.DriftOperationsInProgress.Insert(nodeClaim.Name)
+			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+			result := ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+			Expect(result.RequeueAfter).To(Equal(time.Minute))
+
+			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+			if !drifted {
+				Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
+				return
+			}
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("AMIDrift"))
+		},
+		Entry("drifted", true),
+		Entry("not drifted", false),
+	)
+	It("should recognize an in-place operation in progress the cloud provider wraps", func() {
 		nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
-		cp.DriftStatusErrors[nodeClaim.Name] = errors.New("in-place operation is unresolved")
+		cp.DriftStatusErrors[nodeClaim.Name] = fmt.Errorf("describing instance, %w",
+			cloudprovider.NewDriftOperationInProgressError(errors.New("root volume replacement task is running")))
+		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
+		result := ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
+		Expect(result.RequeueAfter).To(Equal(time.Minute))
+
+		nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
+		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal("AMIDrift"))
+	})
+	It("should keep the Drifted condition and return the error when the cloud provider fails", func() {
+		nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
+		cp.DriftStatusErrors[nodeClaim.Name] = errors.New("cloud API is unavailable")
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 		_ = ExpectObjectReconcileFailed(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
 

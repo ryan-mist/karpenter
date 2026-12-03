@@ -43,6 +43,10 @@ const (
 	InstanceTypeNotFound cloudprovider.DriftReason = "InstanceTypeNotFound"
 )
 
+// driftOperationInProgressRequeue is how long a NodeClaim waits before drift is checked again while the cloud provider
+// can't yet confirm the outcome of the in-place operation it started to resolve the drift.
+const driftOperationInProgressRequeue = time.Minute
+
 // Drift is a nodeclaim sub-controller that adds or removes status conditions on drifted nodeclaims
 type Drift struct {
 	clock                          clock.Clock
@@ -64,6 +68,11 @@ func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		return reconcile.Result{}, nil
 	}
 	driftedReason, err := d.isDrifted(ctx, nodePool, nodeClaim)
+	// The provider is still resolving the drift in place, so the drift state stays as it is until the outcome is known.
+	if cloudprovider.IsDriftOperationInProgressError(err) {
+		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info("keeping drift status condition, in-place operation in progress")
+		return reconcile.Result{RequeueAfter: driftOperationInProgressRequeue}, nil
+	}
 	if err != nil {
 		return reconcile.Result{}, cloudprovider.IgnoreNodeClaimNotFoundError(fmt.Errorf("getting drift, %w", err))
 	}

@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -71,8 +72,11 @@ type CloudProvider struct {
 	// DriftAction is returned with Drifted; empty means ReplaceNode.
 	DriftAction cloudprovider.DisruptionAction
 	// DriftStatuses and DriftStatusErrors override Drifted and DriftAction per NodeClaim name.
-	DriftStatuses             map[string]cloudprovider.DriftStatus
-	DriftStatusErrors         map[string]error
+	DriftStatuses     map[string]cloudprovider.DriftStatus
+	DriftStatusErrors map[string]error
+	// DriftOperationsInProgress holds the names of NodeClaims whose in-place drift operation hasn't been confirmed yet.
+	// GetDriftStatus returns a *DriftOperationInProgressError for them, ahead of DriftStatusErrors and DriftStatuses.
+	DriftOperationsInProgress sets.Set[string]
 	GetDriftStatusCalls       []string
 	NodeClassGroupVersionKind []schema.GroupVersionKind
 	RepairPolicy              []cloudprovider.RepairPolicy
@@ -80,12 +84,13 @@ type CloudProvider struct {
 
 func NewCloudProvider() *CloudProvider {
 	return &CloudProvider{
-		AllowedCreateCalls:       math.MaxInt,
-		CreatedNodeClaims:        map[string]*v1.NodeClaim{},
-		InstanceTypesForNodePool: map[string][]*cloudprovider.InstanceType{},
-		ErrorsForNodePool:        map[string]error{},
-		DriftStatuses:            map[string]cloudprovider.DriftStatus{},
-		DriftStatusErrors:        map[string]error{},
+		AllowedCreateCalls:        math.MaxInt,
+		CreatedNodeClaims:         map[string]*v1.NodeClaim{},
+		InstanceTypesForNodePool:  map[string][]*cloudprovider.InstanceType{},
+		ErrorsForNodePool:         map[string]error{},
+		DriftStatuses:             map[string]cloudprovider.DriftStatus{},
+		DriftStatusErrors:         map[string]error{},
+		DriftOperationsInProgress: sets.New[string](),
 	}
 }
 
@@ -111,6 +116,7 @@ func (c *CloudProvider) Reset() {
 	c.DriftAction = ""
 	c.DriftStatuses = map[string]cloudprovider.DriftStatus{}
 	c.DriftStatusErrors = map[string]error{}
+	c.DriftOperationsInProgress = sets.New[string]()
 	c.GetDriftStatusCalls = nil
 	c.NodeClassGroupVersionKind = []schema.GroupVersionKind{
 		{
@@ -330,6 +336,9 @@ func (c *CloudProvider) GetDriftStatus(_ context.Context, nodeClaim *v1.NodeClai
 	defer c.mu.Unlock()
 
 	c.GetDriftStatusCalls = append(c.GetDriftStatusCalls, nodeClaim.Name)
+	if c.DriftOperationsInProgress.Has(nodeClaim.Name) {
+		return cloudprovider.DriftStatus{}, cloudprovider.NewDriftOperationInProgressError(fmt.Errorf("in-place drift operation for %s is unconfirmed", nodeClaim.Name))
+	}
 	if err, ok := c.DriftStatusErrors[nodeClaim.Name]; ok {
 		return cloudprovider.DriftStatus{}, err
 	}
