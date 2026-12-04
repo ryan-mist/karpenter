@@ -641,6 +641,43 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(lo.EveryBy(cmds, func(cmd disruption.Command) bool { return cmd.Reboot })).To(BeTrue())
 		Expect(rebootingNodeClaims()).To(HaveLen(2))
 	})
+	DescribeTable("should only reboot when the NodePool can refill a failed reboot",
+		func(notReady, deleting, wantReboot bool) {
+			nodePool.Spec.Replicas = new(int64(1))
+			if notReady {
+				nodePool.StatusConditions().SetFalse(v1.ConditionTypeValidationSucceeded, "NotReady", "NotReady")
+			}
+			if deleting {
+				nodePool.Finalizers = append(nodePool.Finalizers, "test.karpenter.sh/finalizer")
+			}
+			nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
+			cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+			applyAndInitialize(nodePool, nodeClaims, nodes)
+			if deleting {
+				Expect(env.Client.Delete(ctx, nodePool)).To(Succeed())
+				Expect(ExpectExists(ctx, env.Client, nodePool).DeletionTimestamp.IsZero()).To(BeFalse())
+			}
+			cloudProvider.GetDriftStatusCalls = nil
+
+			cmds, err := computeCommands(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil))
+
+			Expect(err).ToNot(HaveOccurred())
+			// The provider is asked, so the guard and not candidate filtering is what holds the reboot.
+			Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(nodeClaims[0].Name))
+			if wantReboot {
+				Expect(cmds).To(HaveLen(1))
+				Expect(cmds[0].Reboot).To(BeTrue())
+				Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[0].Name))
+				return
+			}
+			Expect(cmds).To(BeEmpty())
+			Expect(rebootingNodeClaims()).To(BeEmpty())
+			Expect(ExpectExists(ctx, env.Client, nodeClaims[0]).StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+		},
+		Entry("Ready", false, false, true),
+		Entry("NotReady", true, false, false),
+		Entry("deleting", false, true, false),
+	)
 	It("should neither ask the provider nor reboot when the Drifted budget is 0", func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "0", Reasons: []v1.DisruptionReason{v1.DisruptionReasonDrifted}}}
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
