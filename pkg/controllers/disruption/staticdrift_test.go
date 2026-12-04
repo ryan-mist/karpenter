@@ -948,6 +948,8 @@ var _ = Describe("StaticDrift", func() {
 		})
 		DescribeTable("should keep the drift state and not drift nodes when the cloud provider drift status is invalid",
 			func(driftStatus cloudprovider.DriftStatus) {
+				// Only RebootForDrift asks the provider at commit time.
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(true)}}))
 				nodePool.Spec.Replicas = new(int64(1))
 				nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
 				cloudProvider.DriftStatuses[nodeClaim.Name] = driftStatus
