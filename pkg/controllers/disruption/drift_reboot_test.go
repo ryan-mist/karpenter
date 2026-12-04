@@ -286,26 +286,15 @@ var _ = Describe("Drift In-Place Reboot", func() {
 			Expect(queue.GetCommands()).To(BeEmpty())
 			Expect(rebootingNodeClaims()).To(BeEmpty())
 			Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
+			Expect(ExpectExists(ctx, env.Client, nodeClaims[0]).StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 		},
 		Entry("NoOp", cloudprovider.NotDrifted),
 		Entry("an empty status", cloudprovider.DriftStatus{}),
+		Entry("a reason without an action", cloudprovider.DriftStatus{Reason: amiDrift}),
 		Entry("an unsupported action", cloudprovider.DriftStatus{Action: "Teleport", Reason: amiDrift}),
 		Entry("RebootNode without a reason", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}),
 		Entry("ReplaceNode without a reason", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode}),
 	)
-	It("should replace a candidate the provider reports a reason for without an action", func() {
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
-		cloudProvider.DriftStatuses[nodeClaims[0].Name] = cloudprovider.DriftStatus{Reason: amiDrift}
-		applyAndInitialize(nodePool, nodeClaims, nodes)
-
-		ExpectSingletonReconciled(ctx, disruptionController)
-
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(1))
-		Expect(cmds[0].Reboot).To(BeFalse())
-		Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
-		Expect(rebootingNodeClaims()).To(BeEmpty())
-	})
 	DescribeTable("should replace drift that core detected without asking the provider",
 		func(reason cloudprovider.DriftReason) {
 			nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)

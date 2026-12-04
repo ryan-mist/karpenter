@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/metrics"
@@ -945,6 +946,26 @@ var _ = Describe("StaticDrift", func() {
 			cmds := queue.GetCommands()
 			Expect(cmds).To(HaveLen(0))
 		})
+		DescribeTable("should keep the drift state and not drift nodes when the cloud provider drift status is invalid",
+			func(driftStatus cloudprovider.DriftStatus) {
+				nodePool.Spec.Replicas = new(int64(1))
+				nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "AMIDrift", "AMIDrift")
+				cloudProvider.DriftStatuses[nodeClaim.Name] = driftStatus
+				ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool)
+
+				// inform cluster state about nodes and nodeclaims
+				ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
+				ExpectSingletonReconciled(ctx, disruptionController)
+
+				Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(nodeClaim.Name))
+				Expect(queue.GetCommands()).To(BeEmpty())
+				drifted := ExpectExists(ctx, env.Client, nodeClaim).StatusConditions().Get(v1.ConditionTypeDrifted)
+				Expect(drifted.IsTrue()).To(BeTrue())
+				Expect(drifted.Reason).To(Equal("AMIDrift"))
+			},
+			Entry("an empty status", cloudprovider.DriftStatus{}),
+			Entry("a reason without an action", cloudprovider.DriftStatus{Reason: "AMIDrift"}),
+		)
 		It("should ignore nodes with the karpenter.sh/do-not-disrupt annotation", func() {
 			nodePool.Spec.Replicas = new(int64(1))
 			node.Annotations = lo.Assign(node.Annotations, map[string]string{v1.DoNotDisruptAnnotationKey: "true"})
