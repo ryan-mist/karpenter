@@ -194,7 +194,8 @@ func (c *Controller) getDeprovisioningCandidates(ctx context.Context, np *v1.Nod
 		return candidates
 	}
 
-	// Get all StateNodes for this NodePool
+	// Get all StateNodes for this NodePool. A rebooting or re-initializing node is drained, so it is the cheapest to
+	// remove, and the reboot controller yields to its deletion.
 	nodes := make([]*state.StateNode, 0)
 	for n := range c.cluster.Nodes() {
 		if n.Labels()[v1.NodePoolLabelKey] == np.Name && n.NodeClaim != nil && !n.MarkedForDeletion() {
