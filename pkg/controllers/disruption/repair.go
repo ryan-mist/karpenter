@@ -27,7 +27,6 @@ import (
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -37,8 +36,8 @@ import (
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
 	"sigs.k8s.io/karpenter/pkg/controllers/node/health"
 	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
-	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
@@ -272,12 +271,6 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 	if err := r.kubeClient.List(ctx, nodeList, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
-	driftRebooting := sets.New[string]()
-	for n := range r.cluster.Nodes() {
-		if n.Node != nil && isDriftReboot(n) {
-			driftRebooting.Insert(n.Node.Name)
-		}
-	}
 	total := map[string]int{}
 	unhealthy := map[string]int{}
 	for i := range nodeList.Items {
@@ -287,7 +280,15 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 			continue
 		}
 		total[nodePool]++
-		if !driftRebooting.Has(node.Name) && lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+		if !lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+			continue
+		}
+		// Only matching nodes need their NodeClaim, so the lookup stays proportional to the unhealthy count.
+		nodeClaims, err := nodeutils.GetNodeClaims(ctx, r.kubeClient, node)
+		if err != nil {
+			return nil, err
+		}
+		if !lo.SomeBy(nodeClaims, func(nc *v1.NodeClaim) bool { return isDriftReboot(node, nc) }) {
 			unhealthy[nodePool]++
 		}
 	}
@@ -303,13 +304,16 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 }
 
 // isDriftReboot returns whether the node is rebooting, or re-initializing after a reboot, that drift committed. The
-// disruption controller clears DisruptionReason once the reboot ends, so this mostly covers the reboot itself.
-func isDriftReboot(n *state.StateNode) bool {
-	if !n.RebootInProgress() && !n.RebootReinitializing() {
+// disruption controller clears DisruptionReason once the reboot ends and the node initializes, so this covers the
+// reboot itself and the re-initialization after it.
+func isDriftReboot(node *corev1.Node, nodeClaim *v1.NodeClaim) bool {
+	reason := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
+	if !reason.IsTrue() || reason.Reason != string(v1.DisruptionReasonDrifted) {
 		return false
 	}
-	cond := n.NodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
-	return cond.IsTrue() && cond.Reason == string(v1.DisruptionReasonDrifted)
+	rebooting := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	return rebooting.IsTrue() ||
+		(rebooting.IsFalse() && rebooting.Reason == v1.RebootReasonSucceeded && node.Labels[v1.NodeInitializedLabelKey] != "true")
 }
 
 // effectiveDrainBound returns the drain bound for the candidate, carried on the Command and applied by the queue
