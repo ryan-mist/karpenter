@@ -125,15 +125,18 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 		// replacement, don't apply to it. Reboots are committed here and consume the budget; the candidates the provider
 		// replaces go on to the replacement path with what is left. When the pool is at its node limit and can't
 		// terminate first, a ReplaceNode answer can only be reported blocked this pass, so it doesn't count toward the
-		// asks and can't keep a reboot behind it waiting.
-		replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
-		rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked)
-		cmds = append(cmds, rebootCmds...)
-		budget -= len(rebootCmds)
-		if len(replaceCandidates) == 0 || budget == 0 {
-			continue
+		// asks and can't keep a reboot behind it waiting. Without RebootForDrift every candidate is replaced, so the
+		// provider isn't asked and nothing is committed here.
+		if options.FromContext(ctx).FeatureGates.RebootForDrift {
+			replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
+			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked)
+			cmds = append(cmds, rebootCmds...)
+			budget -= len(rebootCmds)
+			if len(replaceCandidates) == 0 || budget == 0 {
+				continue
+			}
+			npCandidates = replaceCandidates
 		}
-		npCandidates = replaceCandidates
 
 		maxDrifts := lo.Min([]int64{
 			int64(budget),

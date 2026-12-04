@@ -156,6 +156,7 @@ var _ = Describe("Drift In-Place Reboot", func() {
 	var nodePool *v1.NodePool
 
 	BeforeEach(func() {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(true)}}))
 		nodePool = test.NodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Disruption: v1.Disruption{
@@ -415,6 +416,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 	var nodePool *v1.NodePool
 
 	BeforeEach(func() {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(true)}}))
 		nodePool = test.StaticNodePool(v1.NodePool{
 			Spec: v1.NodePoolSpec{
 				Replicas:   new(int64(3)),
@@ -567,7 +569,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 	DescribeTable("should bound the provider calls when every candidate is replaced",
 		func(limit int64, terminateFirst bool, wantCalls int, wantCmds int) {
 			if terminateFirst {
-				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
+				ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(true), TerminateFirstDrift: new(true)}}))
 			}
 			nodePool.Spec.Replicas = new(int64(6))
 			nodePool.Spec.Limits = v1.Limits{resources.Node: *resource.NewQuantity(limit, resource.DecimalSI)}
@@ -652,4 +654,68 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
 		Expect(rebootingNodeClaims()).To(BeEmpty())
 	})
+})
+
+var _ = Describe("Drift with RebootForDrift disabled", func() {
+	BeforeEach(func() {
+		ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(false)}}))
+	})
+
+	It("should replace a drifted node without asking the provider", func() {
+		nodePool := test.NodePool(v1.NodePool{
+			Spec: v1.NodePoolSpec{
+				Disruption: v1.Disruption{
+					ConsolidateAfter: v1.MustParseNillableDuration("Never"),
+					Budgets:          []v1.Budget{{Nodes: "100%"}},
+				},
+			},
+		})
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
+		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		cloudProvider.GetDriftStatusCalls = nil
+
+		ExpectSingletonReconciled(ctx, disruptionController)
+
+		Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
+		cmds := queue.GetCommands()
+		Expect(cmds).To(HaveLen(1))
+		Expect(cmds[0].Decision()).To(Equal(disruption.DeleteDecision)) // the node is empty, so nothing needs a replacement
+		Expect(cmds[0].Reboot).To(BeFalse())
+		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).To(ContainElement(v1.DisruptedNoScheduleTaint))
+	})
+	DescribeTable("should replace a static NodePool's drifted nodes without asking the provider",
+		func(limit int64, wantCmds int) {
+			nodePool := test.StaticNodePool(v1.NodePool{
+				Spec: v1.NodePoolSpec{
+					Replicas:   new(int64(3)),
+					Disruption: v1.Disruption{Budgets: []v1.Budget{{Nodes: "2"}}},
+				},
+			})
+			nodePool.Spec.Limits = v1.Limits{resources.Node: *resource.NewQuantity(limit, resource.DecimalSI)}
+			nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
+			for _, nc := range nodeClaims {
+				cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
+			}
+			applyAndInitialize(nodePool, nodeClaims, nodes)
+			cloudProvider.GetDriftStatusCalls = nil
+
+			cmds, err := computeCommands(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil))
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
+			Expect(rebootingNodeClaims()).To(BeEmpty())
+			Expect(cmds).To(HaveLen(wantCmds))
+			for _, cmd := range cmds {
+				Expect(cmd.Reboot).To(BeFalse())
+				Expect(cmd.Replacements).To(HaveLen(1))
+			}
+			if wantCmds == 0 {
+				Expect(recorder.DetectedEvent("static NodePool is at its node limit and cannot stage a replacement")).To(BeTrue())
+			}
+		},
+		Entry("below the node limit", int64(5), 2),
+		Entry("at the node limit", int64(3), 0),
+	)
 })

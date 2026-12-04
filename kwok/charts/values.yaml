@@ -172,4 +172,7 @@ settings:
     # -- nodePoolDriftBackoff is disabled by default.
     # Setting this to true enables per-NodePool exponential back-off on unrecoverable drift replacement failures.
     nodePoolDriftBackoff: false
+    # -- rebootForDrift is ALPHA and is disabled by default.
+    # Setting this to true lets Karpenter reboot a drifted node in place, instead of replacing it, when the cloud provider can resolve the drift that way.
+    rebootForDrift: false
 
