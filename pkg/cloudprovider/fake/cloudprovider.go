@@ -69,7 +69,7 @@ type CloudProvider struct {
 
 	CreatedNodeClaims map[string]*v1.NodeClaim
 	Drifted           cloudprovider.DriftReason
-	// DriftAction is returned with Drifted; empty means ReplaceNode.
+	// DriftAction is returned with Drifted. The fake returns ReplaceNode explicitly when it is empty.
 	DriftAction cloudprovider.DisruptionAction
 	// DriftStatuses and DriftStatusErrors override Drifted and DriftAction per NodeClaim name.
 	DriftStatuses     map[string]cloudprovider.DriftStatus

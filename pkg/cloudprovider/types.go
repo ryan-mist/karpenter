@@ -73,32 +73,29 @@ const (
 	ReplaceNode DisruptionAction = "ReplaceNode"
 )
 
-// DriftStatus is a CloudProvider's answer to whether, why and how a NodeClaim drifted.
+// DriftStatus is a CloudProvider's answer to whether, why and how a NodeClaim drifted. Action is required: a provider
+// must return NoOp explicitly for a NodeClaim that has not drifted, so the zero value is invalid.
 type DriftStatus struct {
 	// Action is NoOp when the NodeClaim has not drifted, ReplaceNode to replace it, or RebootNode when the provider
-	// resolves the drift in place through the reboot lifecycle. An empty Action with a Reason means ReplaceNode, as a
-	// drift reason meant under IsDrifted, so a provider that only sets Reason gets drifted NodeClaims replaced instead
-	// of silently never drifting.
+	// resolves the drift in place through the reboot lifecycle.
 	Action DisruptionAction
-	// Reason is written as the Drifted condition reason. It is required for RebootNode and ReplaceNode.
+	// Reason is written as the Drifted condition reason. It is required for RebootNode and ReplaceNode, and ignored
+	// for NoOp.
 	Reason DriftReason
 }
 
 // NotDrifted is the DriftStatus for a NodeClaim that has not drifted.
 var NotDrifted = DriftStatus{Action: NoOp}
 
-// Normalize returns the status core acts on. NoOp, or no Action and no Reason, is NotDrifted. A Reason without an
-// Action is ReplaceNode, so a provider that only reports why a NodeClaim drifted gets it replaced. RebootNode or
-// ReplaceNode without a Reason is an error, and so is any other Action.
+// Normalize returns the status core acts on. NoOp is NotDrifted, whatever its Reason. RebootNode and ReplaceNode with
+// a Reason are returned unchanged. Anything else is an error: a missing Action (including the zero value and a Reason
+// without an Action), RebootNode or ReplaceNode without a Reason, and any other Action.
 func (s DriftStatus) Normalize() (DriftStatus, error) {
 	switch s.Action {
 	case NoOp:
 		return NotDrifted, nil
 	case "":
-		if s.Reason == "" {
-			return NotDrifted, nil
-		}
-		return DriftStatus{Action: ReplaceNode, Reason: s.Reason}, nil
+		return DriftStatus{}, fmt.Errorf("drift status has no action")
 	case RebootNode, ReplaceNode:
 		if s.Reason == "" {
 			return DriftStatus{}, fmt.Errorf("drift action %q has no reason", s.Action)
@@ -176,7 +173,9 @@ type CloudProvider interface {
 	// even those with no offerings available.
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
-	// and how core should resolve it. Providers that do not support in-place remediation never return RebootNode.
+	// and how core should resolve it. Every status must set Action: NoOp when the NodeClaim has not drifted, or
+	// ReplaceNode or RebootNode with a Reason when it has. Providers that do not support in-place remediation never
+	// return RebootNode.
 	// A provider that resolves drift in place must follow these rules for an in-place operation it started:
 	//   - until it can confirm the operation's outcome, it returns a *DriftOperationInProgressError, not a plain error
 	//     and never RebootNode or NoOp. This holds while the node reboots and after it re-initializes, since a

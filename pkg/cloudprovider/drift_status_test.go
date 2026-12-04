@@ -33,9 +33,6 @@ var _ = Describe("DriftStatus", func() {
 		},
 		Entry("NoOp", cloudprovider.NotDrifted, cloudprovider.NotDrifted, false),
 		Entry("NoOp with a reason", cloudprovider.DriftStatus{Action: cloudprovider.NoOp, Reason: "AMIDrift"}, cloudprovider.NotDrifted, false),
-		Entry("the zero value", cloudprovider.DriftStatus{}, cloudprovider.NotDrifted, false),
-		Entry("a reason without an action, as ReplaceNode",
-			cloudprovider.DriftStatus{Reason: "AMIDrift"}, cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, true),
 		Entry("ReplaceNode",
 			cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, true),
 		Entry("RebootNode",
@@ -46,8 +43,11 @@ var _ = Describe("DriftStatus", func() {
 			_, err := in.Normalize()
 			Expect(err).To(MatchError(ContainSubstring(errorSubstring)))
 		},
+		Entry("the zero value", cloudprovider.DriftStatus{}, "has no action"),
+		Entry("a reason without an action", cloudprovider.DriftStatus{Reason: "AMIDrift"}, "has no action"),
 		Entry("RebootNode without a reason", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}, "has no reason"),
 		Entry("ReplaceNode without a reason", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode}, "has no reason"),
 		Entry("an unknown action", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, `unsupported drift action "Teleport"`),
+		Entry("an unknown action without a reason", cloudprovider.DriftStatus{Action: "Teleport"}, `unsupported drift action "Teleport"`),
 	)
 })
