@@ -125,11 +125,12 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 		// replacement, don't apply to it. Reboots are committed here and consume the budget; the candidates the provider
 		// replaces go on to the replacement path with what is left. When the pool is at its node limit and can't
 		// terminate first, a ReplaceNode answer can only be reported blocked this pass, so it doesn't count toward the
-		// asks and can't keep a reboot behind it waiting. Without RebootForDrift every candidate is replaced, so the
-		// provider isn't asked and nothing is committed here.
+		// asks and can't keep a reboot behind it waiting. A failed reboot deletes the node, and static provisioning won't
+		// refill a NodePool that is NotReady or deleting, so reboots aren't committed there. Without RebootForDrift every
+		// candidate is replaced, so the provider isn't asked and nothing is committed here.
 		if options.FromContext(ctx).FeatureGates.RebootForDrift {
 			replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
-			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked)
+			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked, !canRefill(np))
 			cmds = append(cmds, rebootCmds...)
 			budget -= len(rebootCmds)
 			if len(replaceCandidates) == 0 || budget == 0 {
@@ -189,9 +190,10 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 // reboots it asks for. It stops once budget answers count, or after 2*budget calls. Every answer counts except a
 // ReplaceNode one when replaceBlocked, so replacements the pool can't act on don't use up the asks that reboots behind
 // them need, while the calls stay bounded. It returns the reboot commands and the ReplaceNode candidates, in candidate
-// order. Candidates the provider can't decide on yet are skipped this pass. A failed commit only skips its candidate, so
-// the reboots already committed in this pass are still recorded.
-func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked bool) ([]Command, []*Candidate) {
+// order. Candidates the provider can't decide on yet are skipped this pass. When rebootBlocked, a RebootNode answer only
+// skips its candidate and doesn't count, like a blocked replacement. A failed commit only skips its candidate, so the
+// reboots already committed in this pass are still recorded.
+func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked, rebootBlocked bool) ([]Command, []*Candidate) {
 	var cmds []Command
 	var replace []*Candidate
 	counted, calls := 0, 0
@@ -210,6 +212,10 @@ func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate
 			if !replaceBlocked {
 				counted++
 			}
+			continue
+		}
+		if rebootBlocked {
+			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).V(1).Info("skipping static drift candidate, NodePool can't refill a failed reboot while it is NotReady or deleting")
 			continue
 		}
 		counted++
@@ -250,7 +256,13 @@ func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool
 // Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload with
 // no replacement.
 func terminateFirstAllowed(ctx context.Context, np *v1.NodePool) bool {
-	return options.FromContext(ctx).FeatureGates.TerminateFirstDrift && np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
+	return options.FromContext(ctx).FeatureGates.TerminateFirstDrift && canRefill(np)
+}
+
+// canRefill reports whether static provisioning would refill a static NodePool after one of its nodes is deleted. It
+// refuses NotReady or deleting NodePools.
+func canRefill(np *v1.NodePool) bool {
+	return np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
 }
 
 func (d *StaticDrift) Reason() v1.DisruptionReason {
