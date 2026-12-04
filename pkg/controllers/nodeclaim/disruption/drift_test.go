@@ -147,9 +147,9 @@ var _ = Describe("Drift", func() {
 		Entry("an unknown action, drifted", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, true),
 		Entry("an unknown action, not drifted", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, false),
 	)
-	It("should log an invalid cloud provider drift status as an error once per NodeClaim", func() {
+	It("should log an invalid cloud provider drift status as an error on every drift check", func() {
 		var lines []string
-		logCtx := log.IntoContext(ctx, funcr.NewJSON(func(obj string) { lines = append(lines, obj) }, funcr.Options{Verbosity: 1}))
+		logCtx := log.IntoContext(ctx, funcr.NewJSON(func(obj string) { lines = append(lines, obj) }, funcr.Options{}))
 		errorLines := func() int {
 			return lo.CountBy(lines, func(l string) bool {
 				return strings.Contains(l, "ignoring invalid cloud provider drift status") && strings.Contains(l, `"error":`)
@@ -160,13 +160,6 @@ var _ = Describe("Drift", func() {
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 
 		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
-		Expect(errorLines()).To(Equal(1))
-		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
-		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
-		Expect(errorLines()).To(Equal(1))
-
-		// A different invalid status is reported again.
-		cp.DriftStatuses[nodeClaim.Name] = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}
 		ExpectObjectReconciled(logCtx, env.Client, nodeClaimDisruptionController, nodeClaim)
 		Expect(errorLines()).To(Equal(2))
 	})

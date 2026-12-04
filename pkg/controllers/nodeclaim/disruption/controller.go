@@ -63,8 +63,7 @@ func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider clou
 	return &Controller{
 		kubeClient:    kubeClient,
 		cloudProvider: cloudProvider,
-		drift: &Drift{clock: clk, cloudProvider: cloudProvider, instanceTypeNotFoundCheckCache: cache.New(time.Minute*30, time.Minute),
-			invalidDriftStatusLogCache: cache.New(24*time.Hour, time.Hour)},
+		drift:         &Drift{clock: clk, cloudProvider: cloudProvider, instanceTypeNotFoundCheckCache: cache.New(time.Minute*30, time.Minute)},
 		consolidation: &Consolidation{kubeClient: kubeClient, clock: clk},
 	}
 }
@@ -126,7 +125,6 @@ func (c *Controller) Register(ctx context.Context, m manager.Manager) error {
 
 func (c *Controller) Reset() {
 	c.drift.instanceTypeNotFoundCheckCache.Flush()
-	c.drift.invalidDriftStatusLogCache.Flush()
 }
 
 func (c *Controller) runReconcilers(
