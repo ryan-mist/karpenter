@@ -343,14 +343,10 @@ func BuildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvid
 }
 
 // The disrupting count is reason-dependent, so pass the same reason on to
-// MustGetAllowedDisruptions or NodePoolBudgetMap. It evaluates the rule on cluster
-// state's live nodes under its read lock instead of deep copying every node.
+// MustGetAllowedDisruptions or NodePoolBudgetMap. Cluster state keeps the counts
+// up to date as nodes change; the rule is state.StateNode.DisruptionBudgetContribution.
 func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	numNodes = map[string]int{}
-	disrupting = map[string]int{}
-	for _, b := range cluster.DisruptionBudgetContributions() {
-		countNodePoolStats(b, reason, numNodes, disrupting)
-	}
+	numNodes, disrupting, _ = cluster.DisruptionBudgetStats(reason)
 	return numNodes, disrupting
 }
 
@@ -371,27 +367,6 @@ func NodePoolBudgetMap(ctx context.Context, clk clock.Clock, nodePools map[strin
 		out[name] = remaining
 	}
 	return out
-}
-
-// NodePoolStats against a snapshot the caller already holds.
-func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	numNodes = map[string]int{}
-	disrupting = map[string]int{}
-	for _, node := range nodes {
-		if b, counted := node.DisruptionBudgetContribution(); counted {
-			countNodePoolStats(b, reason, numNodes, disrupting)
-		}
-	}
-	return numNodes, disrupting
-}
-
-// countNodePoolStats adds one counted node to the per-NodePool totals. The rule itself is
-// state.StateNode.DisruptionBudgetContribution.
-func countNodePoolStats(b state.DisruptionBudgetContribution, reason v1.DisruptionReason, numNodes, disrupting map[string]int) {
-	numNodes[b.NodePool]++
-	if b.Disrupting(reason) {
-		disrupting[b.NodePool]++
-	}
 }
 
 // BuildDisruptionBudgets prepares our disruption budget mapping. The disruption budget maps each disruption reason to the number of allowed disruptions.

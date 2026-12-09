@@ -89,23 +89,6 @@ func (in *StateNode) DisruptionBudgetContribution() (b DisruptionBudgetContribut
 	}, true
 }
 
-// DisruptionBudgetContributions returns the DisruptionBudgetContribution of every node that counts towards its
-// NodePool's disruption budgets. It evaluates the rule on the live StateNodes under the read lock rather than on a deep
-// copy of them. Only DisruptionBudgetContribution runs under the lock, and it neither writes nor calls back into
-// Cluster. Reading live StateNodes relies on Cluster replacing, never editing in place, the Node and NodeClaim objects
-// a StateNode points to (see StateNode).
-func (c *Cluster) DisruptionBudgetContributions() []DisruptionBudgetContribution {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]DisruptionBudgetContribution, 0, len(c.nodes))
-	for _, n := range c.nodes {
-		if b, counted := n.DisruptionBudgetContribution(); counted {
-			out = append(out, b)
-		}
-	}
-	return out
-}
-
 // disruptionBudgetAggregate is the per-NodePool disruption budget count kept incrementally, so reads don't have to
 // evaluate the rule on every node. It is guarded by Cluster.mu: Cluster calls update, under the write lock, wherever it
 // stores, edits or removes a StateNode (the same sites that call updateNodePoolResources), and reads take the read
@@ -210,8 +193,8 @@ func (a *disruptionBudgetAggregate) remove(providerID string, b DisruptionBudget
 }
 
 // DisruptionBudgetStats returns, per NodePool, the number of nodes that count towards its disruption budgets and how
-// many of them are disrupting for reason, the same counts NodePoolStats and NodePoolStatsFromNodes compute from
-// scratch: numNodes has an entry for every NodePool ("" included) with a counted node and disrupting only for NodePools
+// many of them are disrupting for reason, the same counts as evaluating DisruptionBudgetContribution on every node:
+// numNodes has an entry for every NodePool ("" included) with a counted node and disrupting only for NodePools
 // with a disrupting node. It costs O(NodePools). The generation identifies the state the counts were taken from.
 func (c *Cluster) DisruptionBudgetStats(reason v1.DisruptionReason) (numNodes, disrupting map[string]int, generation uint64) {
 	c.mu.RLock()

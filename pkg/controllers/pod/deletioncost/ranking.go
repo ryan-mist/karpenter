@@ -42,7 +42,7 @@ import (
 // annotation: groupA maps to math.MinInt32, groupBC is drifted then normal by
 // SavingsRatio DESC with the rank from RankForBC(i, len(groupBC)), and groupD
 // has its annotations cleared.
-func RankNodes(ctx context.Context, kubeClient client.Client, clk clock.Clock, nodes []*state.StateNode, nodePoolMap map[string]*v1.NodePool, nodePoolToInstanceTypesMap map[string]map[string]*cloudprovider.InstanceType) (groupA, groupBC, groupD []*state.StateNode, err error) {
+func RankNodes(ctx context.Context, kubeClient client.Client, clk clock.Clock, cluster *state.Cluster, nodes []*state.StateNode, nodePoolMap map[string]*v1.NodePool, nodePoolToInstanceTypesMap map[string]map[string]*cloudprovider.InstanceType) (groupA, groupBC, groupD []*state.StateNode, err error) {
 	// PDC only annotates pods on nodes Karpenter owns. An unmanaged node with a
 	// deletion timestamp satisfies StateNode.Deleted(), so without this filter it
 	// reaches Group A and gets MinInt32 written on every pod, uncapped.
@@ -68,8 +68,9 @@ func RankNodes(ctx context.Context, kubeClient client.Client, clk clock.Clock, n
 	normal := groups[partitionNormal]
 	cleanupOnly := groups[partitionCleanupOnly]
 
+	// The counts come from cluster state under its lock, not from nodes, which are read without it.
 	budgetFor := func(reason v1.DisruptionReason) map[string]int {
-		numNodes, disrupting := disruption.NodePoolStatsFromNodes(nodes, reason)
+		numNodes, disrupting := disruption.NodePoolStats(cluster, reason)
 		return disruption.NodePoolBudgetMap(ctx, clk, nodePoolMap, numNodes, disrupting, reason)
 	}
 	driftBudget := budgetFor(v1.DisruptionReasonDrifted)

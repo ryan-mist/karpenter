@@ -35,7 +35,6 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
-	"sigs.k8s.io/karpenter/pkg/controllers/disruption"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
@@ -225,6 +224,23 @@ var budgetDiffReasons = []v1.DisruptionReason{
 	v1.DisruptionReasonEmpty, v1.DisruptionReasonUnderutilized, v1.DisruptionReasonDrifted, v1.DisruptionReasonUnhealthy,
 }
 
+// nodePoolStatsFromNodes is the budget count computed from scratch, by evaluating the rule on every node. It was
+// NodePoolStats over a deep copy of cluster state before cluster state kept the counts, and is now the reference those
+// counts are checked against.
+func nodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
+	numNodes = map[string]int{}
+	disrupting = map[string]int{}
+	for _, node := range nodes {
+		if b, counted := node.DisruptionBudgetContribution(); counted {
+			numNodes[b.NodePool]++
+			if b.Disrupting(reason) {
+				disrupting[b.NodePool]++
+			}
+		}
+	}
+	return numNodes, disrupting
+}
+
 // budgetDiffReference is the from-scratch answer the aggregate must match after every step.
 type budgetDiffReference struct {
 	stats map[v1.DisruptionReason][2]map[string]int // reason -> numNodes, disrupting
@@ -244,13 +260,13 @@ func budgetDiffIDsEqual(a, b state.DisruptingNodeIDs) bool {
 	return a.Total == b.Total && a.Marked.Equal(b.Marked) && a.Rebooting.Equal(b.Rebooting) && a.NotReady.Equal(b.NotReady)
 }
 
-// newBudgetDiffReference computes the counts with NodePoolStatsFromNodes over a deep copy of every node, and the node
+// newBudgetDiffReference computes the counts with nodePoolStatsFromNodes over a deep copy of every node, and the node
 // sets from the same copy.
 func newBudgetDiffReference(cluster *state.Cluster) budgetDiffReference {
 	nodes := cluster.DeepCopyNodes()
 	ref := budgetDiffReference{stats: map[v1.DisruptionReason][2]map[string]int{}, ids: map[string]state.DisruptingNodeIDs{}}
 	for _, reason := range budgetDiffReasons {
-		numNodes, disrupting := disruption.NodePoolStatsFromNodes(nodes, reason)
+		numNodes, disrupting := nodePoolStatsFromNodes(nodes, reason)
 		ref.stats[reason] = [2]map[string]int{numNodes, disrupting}
 	}
 	for _, n := range nodes {
@@ -370,13 +386,9 @@ func runBudgetDiffSequence(ctx context.Context, seed uint64, steps int, res *bud
 		for _, reason := range budgetDiffReasons {
 			want := ref.stats[reason]
 			numNodes, disrupting, _ := cluster.DisruptionBudgetStats(reason)
-			liveNumNodes, liveDisrupting := disruption.NodePoolStats(cluster, reason)
-			res.comparisons += 2
+			res.comparisons++
 			if !maps.Equal(want[0], numNodes) || !maps.Equal(want[1], disrupting) {
 				res.mismatch("seed %d step %d %s, %s: DisruptionBudgetStats %v %v, want %v %v", seed, step, op, reason, numNodes, disrupting, want[0], want[1])
-			}
-			if !maps.Equal(want[0], liveNumNodes) || !maps.Equal(want[1], liveDisrupting) {
-				res.mismatch("seed %d step %d %s, %s: NodePoolStats %v %v, want %v %v", seed, step, op, reason, liveNumNodes, liveDisrupting, want[0], want[1])
 			}
 		}
 		for _, nodePool := range append(budgetDiffNodePools, "unknown") {
