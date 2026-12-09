@@ -18,6 +18,7 @@ package state
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
@@ -103,4 +104,163 @@ func (c *Cluster) DisruptionBudgetContributions() []DisruptionBudgetContribution
 		}
 	}
 	return out
+}
+
+// disruptionBudgetAggregate is the per-NodePool disruption budget count kept incrementally, so reads don't have to
+// evaluate the rule on every node. It is guarded by Cluster.mu: Cluster calls update, under the write lock, wherever it
+// stores, edits or removes a StateNode (the same sites that call updateNodePoolResources), and reads take the read
+// lock. Its invariant is that records holds exactly DisruptionBudgetContribution of every counted StateNode in
+// Cluster.nodes, keyed the same way, and pools is the sum of records.
+type disruptionBudgetAggregate struct {
+	records    map[string]DisruptionBudgetContribution // provider id -> contribution of a counted node
+	pools      map[string]*poolDisruptionBudget        // NodePool name ("" for nodes without the label) -> counts
+	generation uint64                                  // bumped on every change
+}
+
+// poolDisruptionBudget holds one NodePool's counts. The sets hold provider ids, so callers can tell which nodes are
+// disrupting, not only how many.
+type poolDisruptionBudget struct {
+	total int
+	// disrupting is |marked ∪ rebooting ∪ notReady|, the disrupting count for every reason but Unhealthy.
+	disrupting int
+	// disruptingExcludingNotReady is |marked ∪ rebooting|, the disrupting count for Unhealthy.
+	disruptingExcludingNotReady int
+
+	marked    sets.Set[string]
+	rebooting sets.Set[string]
+	notReady  sets.Set[string]
+}
+
+func newDisruptionBudgetAggregate() *disruptionBudgetAggregate {
+	return &disruptionBudgetAggregate{records: map[string]DisruptionBudgetContribution{}, pools: map[string]*poolDisruptionBudget{}}
+}
+
+// reset drops every record. The generation keeps increasing, so a generation read before the reset never matches the
+// state after it.
+func (a *disruptionBudgetAggregate) reset() {
+	a.records = map[string]DisruptionBudgetContribution{}
+	a.pools = map[string]*poolDisruptionBudget{}
+	a.generation++
+}
+
+// update records n as the StateNode now stored under providerID, or that the provider id was removed when n is nil.
+// The previous contribution comes from the stored record rather than from the old StateNode, so this doesn't depend on
+// the old StateNode still describing what was counted.
+func (a *disruptionBudgetAggregate) update(providerID string, n *StateNode) {
+	var next DisruptionBudgetContribution
+	var counted bool
+	if n != nil {
+		next, counted = n.DisruptionBudgetContribution()
+	}
+	prev, had := a.records[providerID]
+	if had == counted && prev == next {
+		return
+	}
+	if had {
+		a.remove(providerID, prev)
+		delete(a.records, providerID)
+	}
+	if counted {
+		a.add(providerID, next)
+		a.records[providerID] = next
+	}
+	a.generation++
+}
+
+func (a *disruptionBudgetAggregate) add(providerID string, b DisruptionBudgetContribution) {
+	p, ok := a.pools[b.NodePool]
+	if !ok {
+		p = &poolDisruptionBudget{marked: sets.New[string](), rebooting: sets.New[string](), notReady: sets.New[string]()}
+		a.pools[b.NodePool] = p
+	}
+	p.total++
+	// Disrupting is the same for every reason but Unhealthy, so two counts serve every reason.
+	if b.Disrupting(v1.DisruptionReasonDrifted) {
+		p.disrupting++
+	}
+	if b.Disrupting(v1.DisruptionReasonUnhealthy) {
+		p.disruptingExcludingNotReady++
+	}
+	if b.Marked {
+		p.marked.Insert(providerID)
+	}
+	if b.Rebooting {
+		p.rebooting.Insert(providerID)
+	}
+	if b.NotReady {
+		p.notReady.Insert(providerID)
+	}
+}
+
+func (a *disruptionBudgetAggregate) remove(providerID string, b DisruptionBudgetContribution) {
+	p := a.pools[b.NodePool]
+	p.total--
+	if b.Disrupting(v1.DisruptionReasonDrifted) {
+		p.disrupting--
+	}
+	if b.Disrupting(v1.DisruptionReasonUnhealthy) {
+		p.disruptingExcludingNotReady--
+	}
+	p.marked.Delete(providerID)
+	p.rebooting.Delete(providerID)
+	p.notReady.Delete(providerID)
+	if p.total == 0 {
+		delete(a.pools, b.NodePool)
+	}
+}
+
+// DisruptionBudgetStats returns, per NodePool, the number of nodes that count towards its disruption budgets and how
+// many of them are disrupting for reason, the same counts NodePoolStats and NodePoolStatsFromNodes compute from
+// scratch: numNodes has an entry for every NodePool ("" included) with a counted node and disrupting only for NodePools
+// with a disrupting node. It costs O(NodePools). The generation identifies the state the counts were taken from.
+func (c *Cluster) DisruptionBudgetStats(reason v1.DisruptionReason) (numNodes, disrupting map[string]int, generation uint64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	numNodes = make(map[string]int, len(c.disruptionBudget.pools))
+	disrupting = map[string]int{}
+	for name, p := range c.disruptionBudget.pools {
+		numNodes[name] = p.total
+		d := p.disrupting
+		if reason == v1.DisruptionReasonUnhealthy {
+			d = p.disruptingExcludingNotReady
+		}
+		if d > 0 {
+			disrupting[name] = d
+		}
+	}
+	return numNodes, disrupting, c.disruptionBudget.generation
+}
+
+// DisruptingNodeIDs is one NodePool's counted nodes broken down by why they are disrupting, as provider ids. A node can
+// be in more than one set; Disrupting(reason) is true for the union of the three sets, or of Marked and Rebooting for
+// Unhealthy.
+type DisruptingNodeIDs struct {
+	// Total is the number of nodes that count towards the NodePool's budgets.
+	Total int
+	// Marked are marked for deletion or deleting.
+	Marked sets.Set[string]
+	// Rebooting are rebooting or re-initializing after a reboot.
+	Rebooting sets.Set[string]
+	// NotReady don't have a Ready Node.
+	NotReady sets.Set[string]
+}
+
+// DisruptionBudgetNodeIDs returns copies of nodePool's disrupting node sets and the generation they were taken at. It
+// costs O(disrupting nodes in the NodePool).
+func (c *Cluster) DisruptionBudgetNodeIDs(nodePool string) (DisruptingNodeIDs, uint64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	p, ok := c.disruptionBudget.pools[nodePool]
+	if !ok {
+		return DisruptingNodeIDs{Marked: sets.New[string](), Rebooting: sets.New[string](), NotReady: sets.New[string]()}, c.disruptionBudget.generation
+	}
+	return DisruptingNodeIDs{Total: p.total, Marked: p.marked.Clone(), Rebooting: p.rebooting.Clone(), NotReady: p.notReady.Clone()}, c.disruptionBudget.generation
+}
+
+// DisruptionBudgetGeneration returns a counter that increases whenever a node's disruption budget contribution changes
+// and on Reset, so equal generations mean equal DisruptionBudgetStats and DisruptionBudgetNodeIDs.
+func (c *Cluster) DisruptionBudgetGeneration() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.disruptionBudget.generation
 }
