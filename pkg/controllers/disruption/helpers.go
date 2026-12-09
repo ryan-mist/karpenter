@@ -406,7 +406,9 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 		// (a node.health cohort could zero the budget and freeze repair). An in-flight repair still counts once its
 		// candidate is MarkedForDeletion. Other reasons keep the reason-agnostic "unhealthy nodes consume budget"
 		// semantics introduced for consolidation/drift (kubernetes-sigs/karpenter#981).
-		notReady := nodeutils.GetCondition(node.Node, corev1.NodeReady).Status != corev1.ConditionTrue
+		// A NodeClaim that is rebooting or re-initializing after a reboot passes the filter above even after its Node
+		// has left cluster state (e.g. the instance died); a node with no Node object is not Ready.
+		notReady := node.Node == nil || nodeutils.GetCondition(node.Node, corev1.NodeReady).Status != corev1.ConditionTrue
 		// Count reboots against every disruption budget until the node re-initializes, otherwise
 		// other methods could disrupt concurrently and exceed the NodePool budget.
 		if node.MarkedForDeletion() || rebootDisrupting || (notReady && reason != v1.DisruptionReasonUnhealthy) {

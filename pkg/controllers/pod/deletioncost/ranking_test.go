@@ -803,6 +803,36 @@ var _ = Describe("Ranking", func() {
 			Expect(totalRanked(groupA, groupBC, groupD)).To(Equal(0))
 		})
 
+		It("should _Edge_ rank around a rebooting NodeClaim whose Node was deleted", func() {
+			// A Node can leave cluster state while its NodeClaim, still rebooting, remains (e.g. the instance died
+			// mid-reboot). The budget count must treat the missing Node as NotReady rather than dereference it.
+			nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.NodePoolLabelKey: nodePool.Name}},
+				Status:     v1.NodeClaimStatus{Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}},
+			})
+			ExpectApplied(ctx, env.Client, nodePool)
+			for i := range nodeClaims {
+				ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+			}
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+			nodeClaims[0].StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+			ExpectApplied(ctx, env.Client, nodeClaims[0])
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaims[0]))
+			ExpectFinalizersRemoved(ctx, env.Client, nodes[0])
+			ExpectDeleted(ctx, env.Client, nodes[0])
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
+			Expect(ExpectStateNodeExistsForNodeClaim(cluster, nodeClaims[0]).Node).To(BeNil())
+
+			var stateNodes []*state.StateNode
+			for n := range cluster.Nodes() {
+				stateNodes = append(stateNodes, n)
+			}
+			groupA, groupBC, groupD, err := deletioncost.RankNodes(ctx, env.Client, env.Clock, stateNodes, map[string]*v1.NodePool{nodePool.Name: nodePool}, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(totalRanked(groupA, groupBC, groupD)).To(Equal(2))
+		})
+
 		It("should _Edge_ classify a disrupted node as Group A even without PDB-blocked pods", func() {
 			// The disrupted taint alone defines Group A, whatever else is on the node.
 			nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
