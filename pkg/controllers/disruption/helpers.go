@@ -45,7 +45,6 @@ import (
 	operatorlogging "sigs.k8s.io/karpenter/pkg/operator/logging"
 	pkgscheduling "sigs.k8s.io/karpenter/pkg/scheduling"
 	"sigs.k8s.io/karpenter/pkg/state/cost"
-	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	nodepoolutils "sigs.k8s.io/karpenter/pkg/utils/nodepool"
 	"sigs.k8s.io/karpenter/pkg/utils/pdb"
 )
@@ -344,9 +343,15 @@ func BuildNodePoolMap(ctx context.Context, kubeClient client.Client, cloudProvid
 }
 
 // The disrupting count is reason-dependent, so pass the same reason on to
-// MustGetAllowedDisruptions or NodePoolBudgetMap.
+// MustGetAllowedDisruptions or NodePoolBudgetMap. It evaluates the rule on cluster
+// state's live nodes under its read lock instead of deep copying every node.
 func NodePoolStats(cluster *state.Cluster, reason v1.DisruptionReason) (numNodes, disrupting map[string]int) {
-	return NodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
+	numNodes = map[string]int{}
+	disrupting = map[string]int{}
+	for _, b := range cluster.DisruptionBudgetContributions() {
+		countNodePoolStats(b, reason, numNodes, disrupting)
+	}
+	return numNodes, disrupting
 }
 
 func NodePoolBudgetMap(ctx context.Context, clk clock.Clock, nodePools map[string]*v1.NodePool, numNodes, disrupting map[string]int, reason v1.DisruptionReason) map[string]int {
@@ -373,49 +378,20 @@ func NodePoolStatsFromNodes(nodes []*state.StateNode, reason v1.DisruptionReason
 	numNodes = map[string]int{}
 	disrupting = map[string]int{}
 	for _, node := range nodes {
-		// We only consider nodes that we own and are initialized towards the total.
-		// If a node is launched/registered, but not initialized, pods aren't scheduled
-		// to the node, and these are treated as unhealthy until they're cleaned up.
-		// This prevents odd roundup cases with percentages where replacement nodes that
-		// aren't initialized could be counted towards the total, resulting in more disruptions
-		// to active nodes than desired, where Karpenter should wait for these nodes to be
-		// healthy before continuing. Reboot resets Initialized at issuance, but the node
-		// still counts against the budget until it re-initializes after the reboot
-		// succeeds, so a stuck re-initialization keeps holding the budget.
-		rebootDisrupting := node.RebootInProgress() || node.RebootReinitializing()
-		if !node.Managed() || (!node.Initialized() && !rebootDisrupting) {
-			continue
-		}
-
-		// Additionally, don't consider nodeclaims that have the terminating condition. A nodeclaim should have
-		// the Terminating condition only when the node is drained and cloudprovider.Delete() was successful
-		// on the underlying cloud provider machine.
-		if node.NodeClaim.StatusConditions().Get(v1.ConditionTypeInstanceTerminating).IsTrue() {
-			continue
-		}
-
-		nodePool := node.Labels()[v1.NodePoolLabelKey]
-		numNodes[nodePool]++
-
-		// A node is subtracted from the allowed disruptions when it is:
-		//   1. Marked for deletion (a disruption is already in flight),
-		//   2. Rebooting or re-initializing after a reboot (an in-place disruption is still in flight), for every reason, or
-		//   3. NotReady — EXCEPT for the Unhealthy (repair) budget.
-		// Repair must not count merely-unhealthy nodes: NotReady is precisely repair's trigger, so counting those
-		// nodes against the repair budget would let a wave of unhealthy nodes starve the very budget that repairs them
-		// (a node.health cohort could zero the budget and freeze repair). An in-flight repair still counts once its
-		// candidate is MarkedForDeletion. Other reasons keep the reason-agnostic "unhealthy nodes consume budget"
-		// semantics introduced for consolidation/drift (kubernetes-sigs/karpenter#981).
-		// A NodeClaim that is rebooting or re-initializing after a reboot passes the filter above even after its Node
-		// has left cluster state (e.g. the instance died); a node with no Node object is not Ready.
-		notReady := node.Node == nil || nodeutils.GetCondition(node.Node, corev1.NodeReady).Status != corev1.ConditionTrue
-		// Count reboots against every disruption budget until the node re-initializes, otherwise
-		// other methods could disrupt concurrently and exceed the NodePool budget.
-		if node.MarkedForDeletion() || rebootDisrupting || (notReady && reason != v1.DisruptionReasonUnhealthy) {
-			disrupting[nodePool]++
+		if b, counted := node.DisruptionBudgetContribution(); counted {
+			countNodePoolStats(b, reason, numNodes, disrupting)
 		}
 	}
 	return numNodes, disrupting
+}
+
+// countNodePoolStats adds one counted node to the per-NodePool totals. The rule itself is
+// state.StateNode.DisruptionBudgetContribution.
+func countNodePoolStats(b state.DisruptionBudgetContribution, reason v1.DisruptionReason, numNodes, disrupting map[string]int) {
+	numNodes[b.NodePool]++
+	if b.Disrupting(reason) {
+		disrupting[b.NodePool]++
+	}
 }
 
 // BuildDisruptionBudgets prepares our disruption budget mapping. The disruption budget maps each disruption reason to the number of allowed disruptions.
