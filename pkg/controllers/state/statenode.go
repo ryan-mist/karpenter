@@ -174,6 +174,10 @@ func (n StateNodes) CurrentlyReschedulablePods(ctx context.Context, kubeClient c
 // StateNode is a cached version of a node in the cluster that maintains state which is expensive to compute every time it's
 // needed.  This currently contains node utilization across all the allocatable resources, but will soon be used to
 // compute topology information.
+//
+// Node and NodeClaim are never modified in place. Cluster replaces the pointers (under Cluster.mu) when it observes a
+// new object, and everything that reads a StateNode must treat both objects as read-only. Reads of live StateNodes
+// under Cluster.mu's read lock (e.g. Cluster.DisruptionBudgetContributions) rely on this.
 // +k8s:deepcopy-gen=true
 // nolint: revive
 type StateNode struct {
@@ -395,7 +399,7 @@ func (in *StateNode) RebootInProgress() bool {
 	if in.NodeClaim == nil {
 		return false
 	}
-	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	cond := observedCondition(in.NodeClaim, v1.ConditionTypeRebooting)
 	return cond != nil && cond.IsTrue()
 }
 
@@ -408,8 +412,21 @@ func (in *StateNode) RebootReinitializing() bool {
 	if in.NodeClaim == nil || in.Initialized() {
 		return false
 	}
-	cond := in.NodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	cond := observedCondition(in.NodeClaim, v1.ConditionTypeRebooting)
 	return cond != nil && cond.IsFalse() && cond.Reason == v1.RebootReasonSucceeded
+}
+
+// observedCondition returns the NodeClaim's condition of type t, or nil if it has none. Unlike StatusConditions().Get it
+// doesn't allocate and doesn't initialize absent root and dependent conditions to Unknown (a write), so it is safe on
+// live StateNodes under Cluster.mu's read lock. For a condition type that is neither the root nor a dependent, such as
+// Rebooting or InstanceTerminating, it returns the same condition.
+func observedCondition(nodeClaim *v1.NodeClaim, t string) *status.Condition {
+	for i := range nodeClaim.Status.Conditions {
+		if nodeClaim.Status.Conditions[i].Type == t {
+			return &nodeClaim.Status.Conditions[i]
+		}
+	}
+	return nil
 }
 
 func (in *StateNode) Taints() []corev1.Taint {
@@ -551,7 +568,7 @@ func (in *StateNode) MarkedForDeletion() bool {
 }
 
 func (in *StateNode) Deleted() bool {
-	return (in.NodeClaim != nil && (!in.NodeClaim.DeletionTimestamp.IsZero() || in.NodeClaim.StatusConditions().Get(v1.ConditionTypeInstanceTerminating).IsTrue())) ||
+	return (in.NodeClaim != nil && (!in.NodeClaim.DeletionTimestamp.IsZero() || observedCondition(in.NodeClaim, v1.ConditionTypeInstanceTerminating).IsTrue())) ||
 		(in.Node != nil && in.NodeClaim == nil && !in.Node.DeletionTimestamp.IsZero())
 }
 

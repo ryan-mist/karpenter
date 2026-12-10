@@ -954,6 +954,28 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			Expect(budgets[nodePool.Name]).To(Equal(8))
 		}
 	})
+	It("should count cluster state's live nodes the same as a deep copy of them", func() {
+		// One node of each kind the rule distinguishes: marked, NotReady, rebooting, deleting and InstanceTerminating.
+		cluster.MarkForDeletion(nodeClaims[0].Status.ProviderID)
+		ExpectMakeNodesNotReady(ctx, env.Client, env.Clock, nodes[1])
+		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[1]))
+		nodeClaims[2].StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+		nodeClaims[3].StatusConditions().SetTrue(v1.ConditionTypeInstanceTerminating)
+		ExpectApplied(ctx, env.Client, nodeClaims[2], nodeClaims[3])
+		ExpectDeletionTimestampSet(ctx, env.Client, nodeClaims[4])
+		for _, nc := range nodeClaims[2:5] {
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+		}
+
+		for _, reason := range []v1.DisruptionReason{v1.DisruptionReasonEmpty, v1.DisruptionReasonUnderutilized, v1.DisruptionReasonDrifted, v1.DisruptionReasonUnhealthy} {
+			numNodes, numDisrupting := disruption.NodePoolStats(cluster, reason)
+			copyNumNodes, copyNumDisrupting := disruption.NodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
+			Expect(numNodes).To(Equal(copyNumNodes), "reason %s", reason)
+			Expect(numDisrupting).To(Equal(copyNumDisrupting), "reason %s", reason)
+			Expect(numNodes[nodePool.Name]).To(Equal(9), "reason %s", reason)
+			Expect(numDisrupting[nodePool.Name]).To(Equal(lo.Ternary(reason == v1.DisruptionReasonUnhealthy, 3, 4)), "reason %s", reason)
+		}
+	})
 	It("should count a rebooting node whose Node was deleted as disrupting for all reasons", func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "10"}}
 		ExpectApplied(ctx, env.Client, nodePool)
