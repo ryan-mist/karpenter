@@ -40,7 +40,7 @@ type report struct {
 	Commit    string         `json:"commit"`
 	Sizes     map[string]int `json:"sizes"`
 	Total     float64        `json:"total_time"`
-	Startup   float64        `json:"startup_seconds"`
+	Startup   float64        `json:"leader_startup_seconds"`
 	Resources struct {
 		P95HeapMB   float64 `json:"p95_heap_mb"`
 		AvgCPUCores float64 `json:"avg_cpu_cores"`
@@ -56,7 +56,7 @@ var metrics = []metric{
 	{"total_time", "s", func(r report) float64 { return r.Total / 1e9 }},
 	{"heap_mb", "MB", func(r report) float64 { return r.Resources.P95HeapMB }},
 	{"cpu_cores", "cores", func(r report) float64 { return r.Resources.AvgCPUCores }},
-	{"startup_seconds", "s", func(r report) float64 { return r.Startup }},
+	{"leader_startup_seconds", "s", func(r report) float64 { return r.Startup }},
 }
 
 var low, mid, high = [3]float64{0x1f, 0x8f, 0x6a}, [3]float64{0xf0, 0xef, 0xec}, [3]float64{0xd7, 0x26, 0x3d}

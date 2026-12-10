@@ -19,8 +19,9 @@ package perf
 import "time"
 
 // SchemaVersion is the report format's version: 2 added id, scenario, gauges, histogram quantiles and
-// gates[].overridden, and made phase the phase's own name.
-const SchemaVersion = 2
+// gates[].overridden, and made phase the phase's own name. 3 replaced startup_seconds (pod deletion to synced) with
+// leader_startup_seconds (Lease acquisition to synced) and leader_handoff_seconds (pod deletion to Lease acquisition).
+const SchemaVersion = 3
 
 type Result struct {
 	SchemaVersion int            `json:"schema_version"`
@@ -49,7 +50,7 @@ type Result struct {
 	ReservedMemoryUtil float64 `json:"reserved_memory_utilization"`
 
 	Resources        ResourceStats `json:"resources"`
-	StartupSeconds   float64       `json:"startup_seconds,omitempty"`
+	StartupSeconds   float64       `json:"leader_startup_seconds,omitempty"`
 	StartupCPUSecond float64       `json:"startup_cpu_seconds,omitempty"`
 	PodReady         Quantiles     `json:"pod_ready_seconds"`
 	// Replacement phases only: per replaced node, seconds from its first disrupted event to its delete event, and the
@@ -57,6 +58,8 @@ type Result struct {
 	Replacement           Quantiles `json:"replacement_seconds,omitzero"`
 	UnavailablePodSeconds float64   `json:"unavailable_pod_seconds,omitempty"`
 	PeakUnavailablePods   int       `json:"peak_unavailable_pods,omitempty"`
+	// Restart phases only: seconds from deleting the controller pods to the new leader acquiring the Lease.
+	LeaderHandoffSeconds float64 `json:"leader_handoff_seconds,omitempty"`
 	// TimedOut says which wait ran out of time. The phase's other fields cover the time until then.
 	TimedOut string `json:"timed_out,omitempty"`
 

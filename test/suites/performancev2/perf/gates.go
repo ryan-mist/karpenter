@@ -66,10 +66,15 @@ var (
 		Measures: "Average CPU of the leader over the phase (process_cpu_seconds_total delta over wall time).",
 		OnBreach: "More work per event: scheduler Solve, disruption simulation, or extra reconciles (controller_runtime_reconcile_total in the report's counters shows which controller).",
 		Value:    func(r *Result) float64 { return r.Resources.AvgCPUCores }}
-	StartupSeconds = Metric{Name: "startup_seconds", Kind: KindDuration, Unit: "s", Upper: true,
-		Measures: "Time from deleting the controller pods to the new leader reporting karpenter_cluster_state_synced=1.",
+	StartupSeconds = Metric{Name: "leader_startup_seconds", Kind: KindDuration, Unit: "s", Upper: true,
+		Measures: "Time from the new leader acquiring its Lease (spec.acquireTime) to it reporting karpenter_cluster_state_synced=1.",
 		OnBreach: "Startup got slower: informer sync, cluster state sync, or a startup-time pass over every object. A crashloop here is an outage at scale.",
 		Value:    func(r *Result) float64 { return r.StartupSeconds }}
+	LeaderHandoffSeconds = Metric{Name: "leader_handoff_seconds", Kind: KindDuration, Unit: "s", Upper: true,
+		Measures:         "Time from deleting the controller pods to the new leader acquiring the Lease: the old leader's graceful shutdown, a window with no leader.",
+		OnBreach:         "The old leader exits slower on SIGTERM: a reconcile or disruption pass that ignores cancellation, or a Lease left to expire instead of released.",
+		Value:            func(r *Result) float64 { return r.LeaderHandoffSeconds },
+		ExperimentalOnly: true}
 
 	CPUUtil = Metric{Name: "cpu_util", Kind: KindOutcome, Unit: "fraction",
 		Measures: "Pod CPU requests over allocatable CPU, across the run's nodes at the end of the phase.",
@@ -145,7 +150,7 @@ var (
 	// phase (it's still in the report as latency_stats). Cut for now because in 13 single runs a negative
 	// control (revert #2013) moved it +42%, as much as real regressions did, so it would flake. It needs
 	// repeated runs or base-vs-head on the same cluster before it can gate.
-	Metrics = []Metric{TotalTimeSeconds, PodReady.P50, PodReady.P95, PodReady.P99, PodReady.Max, StartupSeconds, CPUUtil, MemoryUtil, Nodes, PodsDisrupted, HeapMB, CPUCores,
+	Metrics = []Metric{TotalTimeSeconds, PodReady.P50, PodReady.P95, PodReady.P99, PodReady.Max, StartupSeconds, LeaderHandoffSeconds, CPUUtil, MemoryUtil, Nodes, PodsDisrupted, HeapMB, CPUCores,
 		NodeClaimsProvisioned, SingleNodeReplaces, ConsolidationTimedOut, NodeClaimRounds, LatePods, OffRound1Pods, PreRegDupNodeClaims, PostRegNodeClaims,
 		Replacement.P50, Replacement.P95, Replacement.Max, UnavailablePodSeconds, PeakUnavailablePods}
 )

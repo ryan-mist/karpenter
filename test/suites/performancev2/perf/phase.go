@@ -24,6 +24,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -206,16 +207,17 @@ func (p *Phase) AwaitReplacement(pods int, timeout time.Duration, trigger func()
 	return p.end(rep, time.Now())
 }
 
-// Restart deletes the controller pods and measures how long the new leader takes to report
-// karpenter_cluster_state_synced, plus the CPU and heap it spent getting there.
+// Restart deletes the controller pods and measures the new leader from acquiring its Lease to
+// karpenter_cluster_state_synced; the wait before that is leader_handoff_seconds.
 func (r *Run) Restart(name string, timeout time.Duration) *Result {
 	GinkgoHelper()
 	id, gates, skip := r.phaseID(name)
 	if skip {
 		return nil
 	}
+	ns := r.Provider.Controller.Namespace
 	pods := &corev1.PodList{}
-	Expect(r.Provider.Client.List(r.ctx, pods, client.InNamespace(r.Provider.Controller.Namespace), client.MatchingLabelsSelector{Selector: r.Provider.Controller.Selector})).To(Succeed())
+	Expect(r.Provider.Client.List(r.ctx, pods, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: r.Provider.Controller.Selector})).To(Succeed())
 	start := time.Now()
 	for i := range pods.Items {
 		Expect(client.IgnoreNotFound(r.Provider.Client.Delete(r.ctx, &pods.Items[i]))).To(Succeed())
@@ -225,18 +227,43 @@ func (r *Run) Restart(name string, timeout time.Duration) *Result {
 		old[p.Name] = true
 	}
 	rep := &Result{Kind: "startup"}
+	var newLeader string
+	var synced time.Time
 	Eventually(func(g Gomega) {
 		pod, f, err := leader(r.ctx, r.Provider)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(old[pod]).To(BeFalse(), "old controller pod %s still leading", pod)
 		g.Expect(gauge(f, "karpenter_cluster_state_synced")).To(Equal(1.0))
-		rep.StartupSeconds = time.Since(start).Seconds()
+		newLeader, synced = pod, time.Now()
 		rep.Commit = buildCommit(f)
 		rep.StartupCPUSecond = counter(f, "process_cpu_seconds_total")
 		rep.Resources = ResourceStats{P95HeapMB: gauge(f, "go_gc_heap_live_bytes") / (1 << 20), MaxHeapMB: gauge(f, "go_gc_heap_live_bytes") / (1 << 20), Samples: 1}
-	}).WithTimeout(r.timeout(timeout)).WithPolling(time.Second).Should(Succeed())
-	rep.Total = time.Since(start)
+	}).WithTimeout(r.timeout(timeout)).WithPolling(250 * time.Millisecond).Should(Succeed())
+	leases := &coordinationv1.LeaseList{}
+	Expect(r.Provider.Client.List(r.ctx, leases, client.InNamespace(ns))).To(Succeed())
+	var ok bool
+	rep.LeaderHandoffSeconds, rep.StartupSeconds, ok = leaderSplit(start, synced, leases.Items, newLeader)
+	Expect(ok).To(BeTrue(), "no Lease in %s acquired by the new leader %s", ns, newLeader)
+	rep.Total = synced.Sub(start)
 	rep.Active = rep.Total
 	rep.Nodes = len(r.nodes())
 	return r.finish(id, gates, rep)
+}
+
+// leaderSplit splits start..synced at the AcquireTime (leader's clock, so clamped) of the Lease held by "<pod>_<uuid>".
+func leaderSplit(start, synced time.Time, leases []coordinationv1.Lease, pod string) (handoff, startup float64, ok bool) {
+	for _, l := range leases {
+		if l.Spec.HolderIdentity == nil || l.Spec.AcquireTime == nil || !strings.HasPrefix(*l.Spec.HolderIdentity, pod+"_") {
+			continue
+		}
+		at := l.Spec.AcquireTime.Time
+		if at.Before(start) {
+			at = start
+		}
+		if at.After(synced) {
+			at = synced
+		}
+		return at.Sub(start).Seconds(), synced.Sub(at).Seconds(), true
+	}
+	return 0, 0, false
 }
