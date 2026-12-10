@@ -954,7 +954,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			Expect(budgets[nodePool.Name]).To(Equal(8))
 		}
 	})
-	It("should count cluster state's live nodes the same as a deep copy of them", func() {
+	It("should count the same as evaluating the rule on a deep copy of every node", func() {
 		// One node of each kind the rule distinguishes: marked, NotReady, rebooting, deleting and InstanceTerminating.
 		cluster.MarkForDeletion(nodeClaims[0].Status.ProviderID)
 		ExpectMakeNodesNotReady(ctx, env.Client, env.Clock, nodes[1])
@@ -969,7 +969,7 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 
 		for _, reason := range []v1.DisruptionReason{v1.DisruptionReasonEmpty, v1.DisruptionReasonUnderutilized, v1.DisruptionReasonDrifted, v1.DisruptionReasonUnhealthy} {
 			numNodes, numDisrupting := disruption.NodePoolStats(cluster, reason)
-			copyNumNodes, copyNumDisrupting := disruption.NodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
+			copyNumNodes, copyNumDisrupting := nodePoolStatsFromNodes(cluster.DeepCopyNodes(), reason)
 			Expect(numNodes).To(Equal(copyNumNodes), "reason %s", reason)
 			Expect(numDisrupting).To(Equal(copyNumDisrupting), "reason %s", reason)
 			Expect(numNodes[nodePool.Name]).To(Equal(9), "reason %s", reason)
