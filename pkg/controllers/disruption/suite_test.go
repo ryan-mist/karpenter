@@ -954,6 +954,30 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			Expect(budgets[nodePool.Name]).To(Equal(8))
 		}
 	})
+	It("should count a rebooting node whose Node was deleted as disrupting for all reasons", func() {
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "10"}}
+		ExpectApplied(ctx, env.Client, nodePool)
+
+		// The instance died mid-reboot: for a NotReady Node whose instance the cloud provider reports gone, termination
+		// removes the Node's finalizer before the NodeClaim gets InstanceTerminating (node/termination/controller.go).
+		// Cluster state then holds the NodeClaim with a nil Node, and the reboot still has to count against the budget.
+		nodeClaims[0].StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+		ExpectApplied(ctx, env.Client, nodeClaims[0])
+		ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaims[0]))
+		ExpectFinalizersRemoved(ctx, env.Client, nodes[0])
+		ExpectDeleted(ctx, env.Client, nodes[0])
+		ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
+		Expect(ExpectStateNodeExistsForNodeClaim(cluster, nodeClaims[0]).Node).To(BeNil())
+
+		for _, reason := range allKnownDisruptionReasons {
+			numNodes, numDisrupting := disruption.NodePoolStats(cluster, reason)
+			Expect(numNodes[nodePool.Name]).To(Equal(10), "reason %s", reason)
+			Expect(numDisrupting[nodePool.Name]).To(Equal(1), "reason %s", reason)
+			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, reason)
+			Expect(err).To(Succeed())
+			Expect(budgets[nodePool.Name]).To(Equal(9), "reason %s", reason)
+		}
+	})
 	Context("after a successful reboot", func() {
 		// markRebootSucceeded leaves nodes[0] where the reboot controller does on success: Rebooting=False/RebootSucceeded
 		// and the initialized label still removed, waiting on initialization to re-run.
@@ -988,6 +1012,30 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 			ExpectApplied(ctx, env.Client, nodes[0])
 			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
 			expectStats(10, 0)
+		})
+		// Rebooting=False/RebootSucceeded is never cleared, so this applies to any NodeClaim that has ever rebooted.
+		// When its instance goes away, termination deletes the NodeClaim and, for a NotReady Node, removes the Node's
+		// finalizer before the NodeClaim gets InstanceTerminating, leaving a deleting NodeClaim with a nil Node in state.
+		deleteRebootedNode := func() {
+			markRebootSucceeded()
+			Expect(env.Client.Delete(ctx, nodeClaims[0])).To(Succeed())
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaims[0]))
+			ExpectFinalizersRemoved(ctx, env.Client, nodes[0])
+			ExpectDeleted(ctx, env.Client, nodes[0])
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
+			Expect(ExpectStateNodeExistsForNodeClaim(cluster, nodeClaims[0]).Node).To(BeNil())
+		}
+		It("should count a rebooted node whose Node was deleted before its instance terminated as disrupting", func() {
+			deleteRebootedNode()
+			expectStats(10, 1)
+		})
+		It("should run the disruption controller with a rebooted node whose Node was deleted", func() {
+			deleteRebootedNode()
+			// Give drift a candidate so the controller builds the budget mapping over the Node-less StateNode.
+			nodeClaims[1].StatusConditions().SetTrue(v1.ConditionTypeDrifted)
+			ExpectApplied(ctx, env.Client, nodeClaims[1])
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaims[1]))
+			ExpectSingletonReconciled(ctx, disruptionController)
 		})
 		It("should not count an uninitialized node that never rebooted", func() {
 			delete(nodes[0].Labels, v1.NodeInitializedLabelKey)
