@@ -177,7 +177,8 @@ func (n StateNodes) CurrentlyReschedulablePods(ctx context.Context, kubeClient c
 //
 // Node and NodeClaim are never modified in place. Cluster replaces the pointers (under Cluster.mu) when it observes a
 // new object, and everything that reads a StateNode must treat both objects as read-only. Reads of live StateNodes
-// under Cluster.mu's read lock (e.g. Cluster.DisruptionBudgetContributions) rely on this.
+// under Cluster.mu's read lock (e.g. Cluster.DisruptionBudgetContributions) rely on this, and so does Cluster's
+// disruption budget aggregate, which is only updated where Cluster stores or edits a StateNode.
 // +k8s:deepcopy-gen=true
 // nolint: revive
 type StateNode struct {

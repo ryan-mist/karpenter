@@ -308,3 +308,47 @@ func BenchmarkBudgetMapping(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkBudgetStateMutations measures the cluster state writes that change a node's disruption budget
+// contribution, which is what keeping the counts up to date adds to. Each iteration makes two writes to a healthy
+// node and undoes them: MarkUnmark marks and unmarks it, UpdateNode flips its Node between Ready and NotReady (listing
+// and tracking its pods each time) and UpdateNodeClaim starts and ends a reboot on its NodeClaim.
+func BenchmarkBudgetStateMutations(b *testing.B) {
+	ctx := budgetBenchContext()
+	const i = 3 // healthy, not marked, not rebooting
+	providerID := "fake:///" + budgetBenchName(i)
+	ready, notReady := budgetBenchNode(i), budgetBenchNode(i)
+	notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+	plain, rebooting := budgetBenchNodeClaim(i), budgetBenchNodeClaim(i)
+	rebooting.StatusConditions().SetTrue(v1.ConditionTypeRebooting)
+	for _, n := range budgetBenchSizes {
+		b.Run(fmt.Sprintf("MarkUnmark/Nodes=%d", n), func(b *testing.B) {
+			e := newBudgetBenchEnv(ctx, b, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				e.cluster.MarkForDeletion(providerID)
+				e.cluster.UnmarkForDeletion(providerID)
+			}
+		})
+		b.Run(fmt.Sprintf("UpdateNode/Nodes=%d", n), func(b *testing.B) {
+			e := newBudgetBenchEnv(ctx, b, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := e.cluster.UpdateNode(ctx, notReady); err != nil {
+					b.Fatal(err)
+				}
+				if err := e.cluster.UpdateNode(ctx, ready); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("UpdateNodeClaim/Nodes=%d", n), func(b *testing.B) {
+			e := newBudgetBenchEnv(ctx, b, n)
+			b.ReportAllocs()
+			for b.Loop() {
+				e.cluster.UpdateNodeClaim(rebooting)
+				e.cluster.UpdateNodeClaim(plain)
+			}
+		})
+	}
+}

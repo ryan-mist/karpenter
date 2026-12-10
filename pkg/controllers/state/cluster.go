@@ -65,6 +65,7 @@ type Cluster struct {
 	nodeNameToProviderID      map[string]string               // node name -> provider id
 	nodeClaimNameToProviderID map[string]string               // node claim name -> provider id
 	nodePoolResources         map[string]corev1.ResourceList  // node pool name -> resource list
+	disruptionBudget          *disruptionBudgetAggregate      // per node pool disruption budget counts
 	daemonSetPods             sync.Map                        // daemonSet -> existing pod
 
 	repairPolicyMatcher *health.RepairPolicyMatcher // nil when node repair is disabled
@@ -130,6 +131,7 @@ func NewCluster(clk clock.Clock, client client.Client, cloudProvider cloudprovid
 		nodeNameToProviderID:      map[string]string{},
 		nodeClaimNameToProviderID: map[string]string{},
 		nodePoolResources:         map[string]corev1.ResourceList{},
+		disruptionBudget:          newDisruptionBudgetAggregate(),
 
 		NodePoolState: NewNodePoolState(),
 
@@ -354,6 +356,7 @@ func (c *Cluster) UnmarkForDeletion(providerIDs ...string) {
 			oldNode := n.ShallowCopy()
 			n.markedForDeletion = false
 			c.updateNodePoolResources(oldNode, n)
+			c.disruptionBudget.update(id, n)
 			if n.NodeClaim != nil && n.NodeClaim.DeletionTimestamp.IsZero() {
 				c.NodePoolState.MarkNodeClaimActive(n.NodeClaim.Labels[v1.NodePoolLabelKey], n.NodeClaim.Name)
 			}
@@ -371,6 +374,7 @@ func (c *Cluster) MarkForDeletion(providerIDs ...string) {
 			oldNode := n.ShallowCopy()
 			n.markedForDeletion = true
 			c.updateNodePoolResources(oldNode, n)
+			c.disruptionBudget.update(id, n)
 			if n.NodeClaim != nil {
 				c.NodePoolState.MarkNodeClaimDeleting(n.NodeClaim.Labels[v1.NodePoolLabelKey], n.NodeClaim.Name)
 			}
@@ -680,6 +684,7 @@ func (c *Cluster) Reset() {
 	c.nodeClaimNameToProviderID = map[string]string{}
 	c.NodePoolState.Reset()
 	c.nodePoolResources = map[string]corev1.ResourceList{}
+	c.disruptionBudget.reset()
 	c.bindings = map[types.NamespacedName]string{}
 	c.antiAffinityPods = sync.Map{}
 	c.daemonSetPods = sync.Map{}
@@ -762,6 +767,7 @@ func (c *Cluster) newStateFromNodeClaim(nodeClaim *v1.NodeClaim, oldNode *StateN
 		c.cleanupNodeClaim(nodeClaim.Name)
 	}
 	c.updateNodePoolResources(oldNode, n)
+	c.disruptionBudget.update(nodeClaim.Status.ProviderID, n)
 	c.triggerConsolidationOnChange(oldNode, n)
 	return n
 }
@@ -770,11 +776,13 @@ func (c *Cluster) cleanupNodeClaim(name string) {
 	if id := c.nodeClaimNameToProviderID[name]; id != "" {
 		if c.nodes[id].Node == nil {
 			c.updateNodePoolResources(c.nodes[id], nil)
+			c.disruptionBudget.update(id, nil)
 			delete(c.nodes, id)
 		} else {
 			oldNode := c.nodes[id].ShallowCopy()
 			c.nodes[id].NodeClaim = nil
 			c.updateNodePoolResources(oldNode, c.nodes[id])
+			c.disruptionBudget.update(id, c.nodes[id])
 		}
 		c.MarkUnconsolidated()
 	}
@@ -817,6 +825,7 @@ func (c *Cluster) newStateFromNode(ctx context.Context, node *corev1.Node, oldNo
 		c.cleanupNode(node.Name)
 	}
 	c.updateNodePoolResources(oldNode, n)
+	c.disruptionBudget.update(node.Spec.ProviderID, n)
 	c.triggerConsolidationOnChange(oldNode, n)
 	return n, nil
 }
@@ -825,11 +834,13 @@ func (c *Cluster) cleanupNode(name string) {
 	if id := c.nodeNameToProviderID[name]; id != "" {
 		if c.nodes[id].NodeClaim == nil {
 			c.updateNodePoolResources(c.nodes[id], nil)
+			c.disruptionBudget.update(id, nil)
 			delete(c.nodes, id)
 		} else {
 			oldNode := c.nodes[id].ShallowCopy()
 			c.nodes[id].Node = nil
 			c.updateNodePoolResources(oldNode, c.nodes[id])
+			c.disruptionBudget.update(id, c.nodes[id])
 		}
 		delete(c.nodeNameToProviderID, name)
 		c.MarkUnconsolidated()
