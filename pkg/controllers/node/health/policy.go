@@ -65,7 +65,7 @@ type RepairPolicyMatcher struct {
 // and SelectedEligibleAt identify the deterministic source of the selected Action, while TerminationGracePeriod is
 // the shortest bound and TerminationGracePeriodCondition identifies the condition that supplied it.
 type RepairResult struct {
-	Action                           cloudprovider.RepairAction
+	Action                           cloudprovider.DisruptionAction
 	Condition                        corev1.NodeConditionType
 	ConditionStatus                  corev1.ConditionStatus
 	Reason                           string
@@ -112,7 +112,7 @@ func NewRepairPolicyMatcher(ctx context.Context, cloudProvider cloudprovider.Clo
 }
 
 // newRepairPolicyMatcher validates and compiles a complete provider repair policy set.
-func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.RepairAction]) (*RepairPolicyMatcher, error) {
+func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.DisruptionAction]) (*RepairPolicyMatcher, error) {
 	groups := map[policyKey][]compiledPolicy{}
 	var fallbackPolicy compiledPolicy
 	hasFallbackPolicy := false
@@ -160,7 +160,7 @@ func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActi
 	}, nil
 }
 
-func compileRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.RepairAction]) (compiledPolicy, error) {
+func compileRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.DisruptionAction]) (compiledPolicy, error) {
 	compiled := compiledPolicy{RepairPolicy: policy}
 	key := policyKey{conditionType: policy.ConditionType, conditionStatus: policy.ConditionStatus}
 	errs := validateRepairPolicy(index, policy, supportedActions)
@@ -173,7 +173,7 @@ func compileRepairPolicy(index int, policy cloudprovider.RepairPolicy, supported
 	return compiled, errs
 }
 
-func validateRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.RepairAction]) error {
+func validateRepairPolicy(index int, policy cloudprovider.RepairPolicy, supportedActions sets.Set[cloudprovider.DisruptionAction]) error {
 	key := policyKey{conditionType: policy.ConditionType, conditionStatus: policy.ConditionStatus}
 	var errs error
 	appendError := func(err error) {
@@ -202,7 +202,13 @@ func validateRepairPolicy(index int, policy cloudprovider.RepairPolicy, supporte
 			maxRepairPolicyPriority,
 		))
 	}
-	if !supportedActions.Has(policy.Action) {
+	// An unsupported action must never reach the matcher, since ranking it panics. NoOp is rejected rather than
+	// ignored: dropping the policy would hand its nodes to the ReplaceNode fallback, which is more disruptive than
+	// the provider asked for.
+	switch {
+	case policy.Action == cloudprovider.NoOp:
+		appendError(fmt.Errorf("%s has action %q, which is only valid in a DriftStatus", policyValue, policy.Action))
+	case !supportedActions.Has(policy.Action):
 		appendError(fmt.Errorf("%s has unsupported action %q", policyValue, policy.Action))
 	}
 	return errs
