@@ -126,9 +126,10 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 		// replaces go on to the replacement path with what is left. When the pool is at its node limit and can't
 		// terminate first, a ReplaceNode answer can only be reported blocked this pass, so it doesn't count toward the
 		// asks and can't keep a reboot behind it waiting. A failed reboot deletes the node, and static provisioning won't
-		// refill a NodePool that is NotReady or deleting, so reboots aren't committed there. Without RebootForDrift every
-		// candidate is replaced, so the provider isn't asked and nothing is committed here.
-		if options.FromContext(ctx).FeatureGates.RebootForDrift {
+		// refill a NodePool that is NotReady or deleting, so reboots aren't committed there. Unless the provider set
+		// cloudprovider.RebootForDrift, every candidate is replaced, so the provider isn't asked and nothing is committed
+		// here.
+		if cloudprovider.RebootForDrift {
 			replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
 			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked, !canRefill(np))
 			cmds = append(cmds, rebootCmds...)

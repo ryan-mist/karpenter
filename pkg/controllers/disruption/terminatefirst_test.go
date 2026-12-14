@@ -163,7 +163,8 @@ var _ = Describe("TerminateFirstDrift", func() {
 		})
 
 		It("reboots in place instead of terminating first at the node limit when the provider resolves drift with RebootNode", func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(true), TerminateFirstDrift: new(true)}}))
+			enableRebootForDrift()
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true)}}))
 			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("1")}
 			cloudProvider.DriftStatuses[nodeClaim.Name] = rebootDriftStatus
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
@@ -594,7 +595,8 @@ var _ = Describe("TerminateFirstDrift", func() {
 		})
 
 		It("reboots a reserved node in a full reservation in place instead of terminating it first when the provider resolves drift with RebootNode", func() {
-			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{RebootForDrift: new(true), TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
+			enableRebootForDrift()
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(true), ReservedCapacity: new(true)}}))
 			setupReservedOffering(0, true, v1.CapacityTypeReserved) // full but healthy, reserved-only pool
 			cloudProvider.DriftStatuses[nodeClaim.Name] = rebootDriftStatus
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)

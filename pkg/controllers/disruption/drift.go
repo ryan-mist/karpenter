@@ -168,10 +168,10 @@ var coreDriftReasons = sets.New(
 // an error (including an in-place operation whose outcome the provider can't confirm yet), a NoOp or an invalid status
 // skips the candidate. The drift subcontroller clears the condition after a NoOp, and keeps it after an error or an
 // invalid status, which it reports. Drift that core detected itself is replaced without asking the provider, and so is
-// all drift when RebootForDrift is disabled.
+// all drift when the provider hasn't set cloudprovider.RebootForDrift.
 func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
 	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
-	if !options.FromContext(ctx).FeatureGates.RebootForDrift || coreDriftReasons.Has(reason) {
+	if !cloudprovider.RebootForDrift || coreDriftReasons.Has(reason) {
 		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: cloudprovider.DriftReason(reason)}, true
 	}
 	driftStatus, err := cloudProvider.GetDriftStatus(ctx, candidate.NodeClaim)
