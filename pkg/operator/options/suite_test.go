@@ -131,7 +131,6 @@ var _ = Describe("Options", func() {
 					StaticCapacity:          new(false),
 					CapacityBuffer:          new(false),
 					NodePoolDriftBackoff:    new(false),
-					RebootForDrift:          new(false),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig:   nil,
@@ -162,7 +161,7 @@ var _ = Describe("Options", func() {
 				"--batch-idle-duration", "5s",
 				"--preference-policy", "Ignore",
 				"--min-values-policy", "BestEffort",
-				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true,RebootForDrift=true",
+				"--feature-gates", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true",
 				"--scheduler-config", `{"podTopologySpread":{"defaultConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}]}}`,
 			)
 			Expect(err).To(BeNil())
@@ -194,7 +193,6 @@ var _ = Describe("Options", func() {
 					StaticCapacity:          new(true),
 					CapacityBuffer:          new(true),
 					NodePoolDriftBackoff:    new(true),
-					RebootForDrift:          new(true),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig: &options.SchedulerConfiguration{
@@ -229,7 +227,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("BATCH_IDLE_DURATION", "5s")
 			os.Setenv("PREFERENCE_POLICY", "Ignore")
 			os.Setenv("MIN_VALUES_POLICY", "BestEffort")
-			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true,RebootForDrift=true")
+			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true")
 			os.Setenv("SCHEDULER_CONFIG", `{"podTopologySpread":{"defaultConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}]}}`)
 			fs = &options.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
@@ -265,7 +263,6 @@ var _ = Describe("Options", func() {
 					StaticCapacity:          new(true),
 					CapacityBuffer:          new(true),
 					NodePoolDriftBackoff:    new(true),
-					RebootForDrift:          new(true),
 				},
 				IgnoreDRARequests: new(true),
 				SchedulerConfig: &options.SchedulerConfiguration{
@@ -295,7 +292,7 @@ var _ = Describe("Options", func() {
 			os.Setenv("BATCH_IDLE_DURATION", "5s")
 			os.Setenv("PREFERENCE_POLICY", "Ignore")
 			os.Setenv("MIN_VALUES_POLICY", "BestEffort")
-			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true,RebootForDrift=true")
+			os.Setenv("FEATURE_GATES", "ReservedCapacity=false,SpotToSpotConsolidation=true,NodeRepair=true,NodeOverlay=true,StaticCapacity=true,CapacityBuffer=true,NodePoolDriftBackoff=true")
 			fs = &options.FlagSet{
 				FlagSet: flag.NewFlagSet("karpenter", flag.ContinueOnError),
 			}
@@ -337,7 +334,6 @@ var _ = Describe("Options", func() {
 					StaticCapacity:          new(true),
 					CapacityBuffer:          new(true),
 					NodePoolDriftBackoff:    new(true),
-					RebootForDrift:          new(true),
 				},
 				IgnoreDRARequests: new(true),
 			}))
@@ -375,7 +371,6 @@ var _ = Describe("Options", func() {
 			Entry("when TerminateFirstDrift is overridden", "TerminateFirstDrift"),
 			Entry("when TerminateFirstRepair is overridden", "TerminateFirstRepair"),
 			Entry("when NodePoolDriftBackoff is overridden", "NodePoolDriftBackoff"),
-			Entry("when RebootForDrift is overridden", "RebootForDrift"),
 		)
 	})
 
