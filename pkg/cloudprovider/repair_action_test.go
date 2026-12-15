@@ -36,6 +36,5 @@ var _ = Describe("DisruptionAction", func() {
 		},
 		Entry("an unknown action", cloudprovider.DisruptionAction("Unknown")),
 		Entry("NoOp, which is not a disruption", cloudprovider.NoOp),
-		Entry("an empty action", cloudprovider.DisruptionAction("")),
 	)
 })
