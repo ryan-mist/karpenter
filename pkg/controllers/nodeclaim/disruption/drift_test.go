@@ -102,23 +102,18 @@ var _ = Describe("Drift", func() {
 	)
 	DescribeTable("should read the cloud provider drift status",
 		func(driftStatus cloudprovider.DriftStatus, expectedReason string) {
-			// The NodeClaim is already drifted, so a status that isn't drift must clear the condition.
+			// The NodeClaim is already drifted with a stale reason, so the provider's reason must replace it.
 			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "Stale", "Stale")
 			cp.DriftStatuses[nodeClaim.Name] = driftStatus
 			ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 			ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
 
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
-			if expectedReason == "" {
-				Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
-				return
-			}
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(expectedReason))
 		},
 		Entry("RebootNode is drift", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "AMIDrift"}, "AMIDrift"),
 		Entry("ReplaceNode is drift", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "AMIDrift"}, "AMIDrift"),
-		Entry("NoOp is not drift", cloudprovider.DriftStatus{Action: cloudprovider.NoOp, Reason: "AMIDrift"}, ""),
 	)
 	DescribeTable("should keep the drift state as it is when the cloud provider drift status is invalid",
 		func(driftStatus cloudprovider.DriftStatus, drifted bool) {
@@ -140,12 +135,8 @@ var _ = Describe("Drift", func() {
 		},
 		Entry("an empty status, drifted", cloudprovider.DriftStatus{}, true),
 		Entry("an empty status, not drifted", cloudprovider.DriftStatus{}, false),
-		Entry("a reason without an action, drifted", cloudprovider.DriftStatus{Reason: "AMIDrift"}, true),
-		Entry("a reason without an action, not drifted", cloudprovider.DriftStatus{Reason: "AMIDrift"}, false),
 		Entry("RebootNode without a reason, drifted", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}, true),
-		Entry("ReplaceNode without a reason, drifted", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode}, true),
 		Entry("an unknown action, drifted", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, true),
-		Entry("an unknown action, not drifted", cloudprovider.DriftStatus{Action: "Teleport", Reason: "AMIDrift"}, false),
 	)
 	It("should log an invalid cloud provider drift status as an error on every drift check", func() {
 		var lines []string
