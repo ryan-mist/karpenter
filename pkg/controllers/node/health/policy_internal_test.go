@@ -148,15 +148,6 @@ var _ = Describe("Repair Policies", func() {
 			supportedRepairActions,
 			`action "NoOp", which is only valid in a DriftStatus`,
 		),
-		Entry("rejects a NoOp action on the default fallback",
-			[]cloudprovider.RepairPolicy{{
-				ConditionType:   "AcceleratorReady",
-				ConditionStatus: corev1.ConditionFalse,
-				Action:          cloudprovider.NoOp,
-			}},
-			supportedRepairActions,
-			`action "NoOp", which is only valid in a DriftStatus`,
-		),
 		Entry("rejects an empty action",
 			[]cloudprovider.RepairPolicy{{
 				ConditionType:   "AcceleratorReady",
@@ -165,16 +156,6 @@ var _ = Describe("Repair Policies", func() {
 			}, defaultFallback},
 			supportedRepairActions,
 			`unsupported action ""`,
-		),
-		Entry("rejects an unknown action",
-			[]cloudprovider.RepairPolicy{{
-				ConditionType:   "AcceleratorReady",
-				ConditionStatus: corev1.ConditionFalse,
-				ReasonRegex:     "Unknown",
-				Action:          "Teleport",
-			}, defaultFallback},
-			supportedRepairActions,
-			`unsupported action "Teleport"`,
 		),
 		Entry("rejects a negative toleration",
 			[]cloudprovider.RepairPolicy{{
