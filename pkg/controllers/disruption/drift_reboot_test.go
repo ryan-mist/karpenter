@@ -478,30 +478,36 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(rebootingNodeClaims()).To(HaveLen(2))
 	})
-	It("should split the budget between reboots and replacements", func() {
-		nodePool.Spec.Replicas = new(int64(4))
-		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(4, nodePool)
-		applyAndInitialize(nodePool, nodeClaims, nodes)
-		// Candidate order isn't fixed, so every candidate reboots except one the provider replaces.
-		replaced := nodeClaims[0].Name
-		for _, nc := range nodeClaims[1:] {
-			cloudProvider.DriftStatuses[nc.Name] = rebootDriftStatus
-		}
-		cloudProvider.DriftStatuses[replaced] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
+	DescribeTable("should split the budget between reboots and replacements",
+		func(replicas, replacing int) {
+			nodePool.Spec.Replicas = new(int64(replicas))
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
+			nodeClaims, nodes := driftedNodeClaimsAndNodes(replicas, nodePool)
+			replaced := sets.New(lo.Map(nodeClaims[:replacing], func(nc *v1.NodeClaim, _ int) string { return nc.Name })...)
+			for _, nc := range nodeClaims {
+				cloudProvider.DriftStatuses[nc.Name] = lo.Ternary(replaced.Has(nc.Name),
+					cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}, rebootDriftStatus)
+			}
+			applyAndInitialize(nodePool, nodeClaims, nodes)
 
-		ExpectSingletonReconciled(ctx, disruptionController)
+			ExpectSingletonReconciled(ctx, disruptionController)
 
-		rebooting := rebootingNodeClaims()
-		cmds := queue.GetCommands()
-		// Two disruptions in total, whatever the split.
-		Expect(len(rebooting) + len(cmds)).To(Equal(2))
-		Expect(rebooting).ToNot(ContainElement(replaced))
-		for _, cmd := range cmds {
-			Expect(cmd.Decision()).To(Equal(disruption.ReplaceDecision))
-			Expect(cmd.Candidates[0].NodeClaim.Name).To(Equal(replaced))
-		}
-	})
+			rebooting := rebootingNodeClaims()
+			cmds := queue.GetCommands()
+			// Two disruptions in total, whatever the candidate order.
+			Expect(len(rebooting) + len(cmds)).To(Equal(2))
+			for _, name := range rebooting {
+				Expect(replaced.Has(name)).To(BeFalse())
+			}
+			for _, cmd := range cmds {
+				Expect(cmd.Decision()).To(Equal(disruption.ReplaceDecision))
+				Expect(replaced.Has(cmd.Candidates[0].NodeClaim.Name)).To(BeTrue())
+			}
+		},
+		Entry("mostly reboots", 4, 1),
+		// Leaves two replacements after a reboot, so replacements only get the budget the reboot leaves.
+		Entry("mostly replacements", 3, 2),
+	)
 	It("should reboot one candidate and block the replacement of another at the node limit", func() {
 		nodePool.Spec.Replicas = new(int64(2))
 		nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse(strconv.Itoa(2))}
@@ -588,20 +594,6 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(cloudProvider.GetDriftStatusCalls).To(ContainElements(lo.Map(nodeClaims[:5], func(nc *v1.NodeClaim, _ int) string { return nc.Name })))
 		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[5].Name))
 		Expect(queue.GetCommands()).To(BeEmpty())
-	})
-	It("should spend on replacements only the budget reboots leave", func() {
-		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
-		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
-		for _, nc := range nodeClaims[1:] {
-			cloudProvider.DriftStatuses[nc.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
-		}
-		applyAndInitialize(nodePool, nodeClaims, nodes)
-
-		ExpectSingletonReconciled(ctx, disruptionController)
-
-		// Two disruptions in total, whatever the candidate order.
-		Expect(len(rebootingNodeClaims()) + len(queue.GetCommands())).To(Equal(2))
 	})
 	It("should skip a candidate whose reboot commit fails and still reboot the others", func() {
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
