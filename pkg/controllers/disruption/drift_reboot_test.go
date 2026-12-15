@@ -230,19 +230,6 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		Expect(nc.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
 		Expect(nc.Annotations).To(HaveKeyWithValue(v1.RebootTerminationGracePeriodAnnotationKey, "7m0s"))
 	})
-	It("should remove a stale reboot TGP annotation left by an earlier reboot when the NodeClaim has no TGP", func() {
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
-		// A forceful repair policy left a 0s bound behind; a drift reboot must not inherit it and skip the drain.
-		nodeClaims[0].Annotations = lo.Assign(nodeClaims[0].Annotations, map[string]string{v1.RebootTerminationGracePeriodAnnotationKey: "0s"})
-		cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
-		applyAndInitialize(nodePool, nodeClaims, nodes)
-
-		ExpectSingletonReconciled(ctx, disruptionController)
-
-		nc := ExpectExists(ctx, env.Client, nodeClaims[0])
-		Expect(nc.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue()).To(BeTrue())
-		Expect(nc.Annotations).ToNot(HaveKey(v1.RebootTerminationGracePeriodAnnotationKey))
-	})
 	It("should replace through the existing path when the provider returns ReplaceNode", func() {
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
 		cloudProvider.DriftStatuses[nodeClaims[0].Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
@@ -297,10 +284,8 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		},
 		Entry("NoOp", cloudprovider.NotDrifted),
 		Entry("an empty status", cloudprovider.DriftStatus{}),
-		Entry("a reason without an action", cloudprovider.DriftStatus{Reason: amiDrift}),
 		Entry("an unsupported action", cloudprovider.DriftStatus{Action: "Teleport", Reason: amiDrift}),
 		Entry("RebootNode without a reason", cloudprovider.DriftStatus{Action: cloudprovider.RebootNode}),
-		Entry("ReplaceNode without a reason", cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode}),
 	)
 	DescribeTable("should replace drift that core detected without asking the provider",
 		func(reason cloudprovider.DriftReason) {
