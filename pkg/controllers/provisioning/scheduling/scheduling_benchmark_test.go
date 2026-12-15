@@ -48,6 +48,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/operator/injection"
 	"sigs.k8s.io/karpenter/pkg/operator/logging"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
 	"sigs.k8s.io/karpenter/pkg/test"
 )
 
@@ -168,11 +169,22 @@ func benchmarkScheduler(b *testing.B, pods []*corev1.Pod, opts ...scheduling.Opt
 
 	b.ResetTimer()
 	// Pack benchmark
-	start := time.Now()
+	var solveTime time.Duration
 	podsScheduledInRound1 := 0
 	nodesInRound1 := 0
 	for i := 0; i < b.N; i++ {
+		// A Scheduler is single-use (Solve closes its topology Simulation), so each iteration gets a fresh one, built
+		// outside the timer.
+		if i > 0 {
+			b.StopTimer()
+			if scheduler, err = setupScheduler(ctx, pods, append(opts, scheduling.NumConcurrentReconciles(5))...); err != nil {
+				b.Fatalf("creating scheduler, %s", err)
+			}
+			b.StartTimer()
+		}
+		start := time.Now()
 		results, err := scheduler.Solve(ctx, pods)
+		solveTime += time.Since(start)
 		if err != nil {
 			b.Fatalf("expected scheduler to schedule all pods without error, got %s", err)
 		}
@@ -207,8 +219,7 @@ func benchmarkScheduler(b *testing.B, pods []*corev1.Pod, opts ...scheduling.Opt
 			}
 		}
 	}
-	duration := time.Since(start)
-	podsPerSec := float64(len(pods)) / (duration.Seconds() / float64(b.N))
+	podsPerSec := float64(len(pods)) / (solveTime.Seconds() / float64(b.N))
 	b.ReportMetric(podsPerSec, "pods/sec")
 	b.ReportMetric(float64(podsScheduledInRound1), "pods")
 	b.ReportMetric(float64(nodesInRound1), "nodes")
@@ -232,7 +243,7 @@ func setupScheduler(ctx context.Context, pods []*corev1.Pod, opts ...scheduling.
 	client := fakecr.NewFakeClient()
 	clock := &clock.RealClock{}
 	cluster = state.NewCluster(clock, client, cloudProvider)
-	topology, err := scheduling.NewTopology(ctx, client, cluster, nil, []*v1.NodePool{nodePool}, map[string][]*cloudprovider.InstanceType{
+	topology, err := scheduling.NewTopology(ctx, topologystate.NewState(clock, client, cluster), nil, []*v1.NodePool{nodePool}, map[string][]*cloudprovider.InstanceType{
 		nodePool.Name: instanceTypes,
 	}, pods, opts...)
 	if err != nil {

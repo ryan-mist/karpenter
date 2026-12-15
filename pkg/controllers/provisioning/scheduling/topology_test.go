@@ -35,8 +35,10 @@ import (
 	"sigs.k8s.io/karpenter/pkg/cloudprovider/fake"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	topologystate "sigs.k8s.io/karpenter/pkg/state/topology"
 	"sigs.k8s.io/karpenter/pkg/test"
 	. "sigs.k8s.io/karpenter/pkg/test/expectations"
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 )
 
 var _ = Describe("Topology", func() {
@@ -1351,7 +1353,7 @@ var _ = Describe("Topology", func() {
 					MaxSkew:           1,
 				}},
 			})
-			topology, err := scheduling.NewTopology(ctx, env.Client, cluster, nil, []*v1.NodePool{nodePool},
+			simulation, err := scheduling.NewTopology(ctx, topologystate.NewState(env.Clock, env.Client, cluster), nil, []*v1.NodePool{nodePool},
 				map[string][]*cloudprovider.InstanceType{nodePool.Name: cloudProvider.InstanceTypes}, []*corev1.Pod{pod})
 			Expect(err).ToNot(HaveOccurred())
 			Expect(pod.Spec.TopologySpreadConstraints[0].LabelSelector.MatchExpressions).To(BeEmpty())
@@ -1359,7 +1361,7 @@ var _ = Describe("Topology", func() {
 			// Update is re-run on the same pod object after every preference relaxation, and disruption reuses
 			// candidate pods across simulations, so the selector must not accumulate injected requirements.
 			for range 5 {
-				Expect(topology.Update(ctx, pod)).To(Succeed())
+				Expect(simulation.Refresh(ctx, pod)).To(Succeed())
 			}
 			Expect(pod.Spec.TopologySpreadConstraints[0].LabelSelector.MatchExpressions).To(BeEmpty())
 		})
@@ -1380,7 +1382,7 @@ var _ = Describe("Topology", func() {
 					MaxSkew:           1,
 				}},
 			}, 3)
-			_, err := scheduling.NewTopology(ctx, env.Client, cluster, nil, []*v1.NodePool{nodePool},
+			_, err := scheduling.NewTopology(ctx, topologystate.NewState(env.Clock, env.Client, cluster), nil, []*v1.NodePool{nodePool},
 				map[string][]*cloudprovider.InstanceType{nodePool.Name: cloudProvider.InstanceTypes}, pods)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(selector.MatchExpressions).To(BeEmpty())
@@ -3371,7 +3373,7 @@ var _ = Describe("Topology", func() {
 			// silently stop guarding the behavior it exists to guard.
 			Eventually(func(g Gomega) {
 				podList := &corev1.PodList{}
-				g.Expect(env.Client.List(ctx, podList, scheduling.TopologyListOptions("default", deducedSelector))).To(Succeed())
+				g.Expect(env.Client.List(ctx, podList, podutils.TopologyListOptions("default", deducedSelector))).To(Succeed())
 				g.Expect(podList.Items).To(HaveLen(2))
 			}, time.Second).Should(Succeed())
 			newPods := ownedPods(2)
