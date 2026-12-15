@@ -461,24 +461,6 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(rebootingNodeClaims()).To(HaveLen(1))
 	})
-	It("should ask the provider about at most budget candidates when it replaces them", func() {
-		nodePool.Spec.Replicas = new(int64(20))
-		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
-		nodeClaims, nodes := driftedNodeClaimsAndNodes(20, nodePool)
-		for _, nc := range nodeClaims {
-			cloudProvider.DriftStatuses[nc.Name] = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: amiDrift}
-		}
-		applyAndInitialize(nodePool, nodeClaims, nodes)
-		cloudProvider.GetDriftStatusCalls = nil
-
-		ExpectSingletonReconciled(ctx, disruptionController)
-
-		Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(2))
-		cmds := queue.GetCommands()
-		Expect(cmds).To(HaveLen(2))
-		Expect(lo.Map(cmds, func(cmd *disruption.Command, _ int) string { return cmd.Candidates[0].NodeClaim.Name })).To(
-			ConsistOf(cloudProvider.GetDriftStatusCalls))
-	})
 	It("should consume the budget across passes before the informer observes the committed reboots", func() {
 		nodePool.Spec.Replicas = new(int64(5))
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "2"}}
@@ -577,6 +559,10 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 
 			Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(wantCalls))
 			Expect(cmds).To(HaveLen(wantCmds))
+			// Every replacement is one of the candidates the provider was asked about.
+			for _, cmd := range cmds {
+				Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(cmd.Candidates[0].NodeClaim.Name))
+			}
 			Expect(rebootingNodeClaims()).To(BeEmpty())
 		},
 		// The replacements can only be reported blocked, so they don't count toward the asks, but the calls stop at
