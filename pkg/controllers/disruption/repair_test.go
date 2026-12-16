@@ -222,7 +222,7 @@ var _ = Describe("Repair", func() {
 		Expect(cmds[0].Replacements).To(BeEmpty())
 	})
 
-	It("should commit an in-place reboot (no replacement, no termination) for a Reboot policy", func() {
+	It("should commit an in-place reboot (no replacement, no termination) for a RebootNode policy", func() {
 		useRepairPolicies([]cloudprovider.RepairPolicy{
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, ReasonRegex: "RebootMe", TolerationDuration: 10 * time.Minute, Action: cloudprovider.RebootNode, TerminationGracePeriod: lo.ToPtr(5 * time.Minute)},
 			{ConditionType: "BadNode", ConditionStatus: corev1.ConditionFalse, TolerationDuration: 30 * time.Minute, Action: cloudprovider.ReplaceNode},
@@ -669,6 +669,39 @@ var _ = Describe("Repair", func() {
 		}
 	})
 
+	DescribeTable("should count unhealthy rebooting nodes toward the circuit breaker only for repair reboots",
+		func(reason v1.DisruptionReason, tripped bool) {
+			const count = 10
+			nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
+			for i := range nodes {
+				initNode(nodeClaims[i], nodes[i])
+			}
+			markUnhealthy(nodes[0], "BadNode")
+			env.Clock.Step(31 * time.Minute)
+			// Two more nodes go unhealthy while they reboot, which would put the pool over 20% if they were counted.
+			for _, i := range []int{1, 2} {
+				nc := ExpectExists(ctx, env.Client, nodeClaims[i])
+				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
+				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
+				ExpectApplied(ctx, env.Client, nc)
+				ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
+				markUnhealthy(nodes[i], "BadNode")
+			}
+
+			ExpectSingletonReconciled(ctx, repairController)
+
+			cmds := queue.GetCommands()
+			if tripped {
+				Expect(cmds).To(BeEmpty())
+				Expect(recorder.Calls(karpenterevents.NodeRepairBlocked)).To(BeNumerically(">", 0))
+				return
+			}
+			Expect(cmds).To(HaveLen(1))
+			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
+		},
+		Entry("drift reboots are not counted", v1.DisruptionReasonDrifted, false),
+		Entry("repair reboots are counted", v1.DisruptionReasonUnhealthy, true),
+	)
 	It("should round the repair circuit-breaker threshold up for small NodePools", func() {
 		const count = 3
 		nodeClaims, nodes := test.NodeClaimsAndNodes(count, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
@@ -680,46 +713,6 @@ var _ = Describe("Repair", func() {
 
 		ExpectSingletonReconciled(ctx, repairController)
 		Expect(queue.GetCommands()).To(HaveLen(1))
-	})
-
-	Context("reboots in the circuit breaker", func() {
-		var nodeClaims []*v1.NodeClaim
-		var nodes []*corev1.Node
-
-		// Ten nodes with one eligible fault, and two more unhealthy nodes rebooting for reason, which would trip the breaker.
-		setup := func(reason v1.DisruptionReason) {
-			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
-			ExpectApplied(ctx, env.Client, nodePool)
-			nodeClaims, nodes = test.NodeClaimsAndNodes(10, v1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Labels: labels()}})
-			for i := range nodes {
-				initNode(nodeClaims[i], nodes[i])
-			}
-			markUnhealthy(nodes[0], "BadNode")
-			env.Clock.Step(31 * time.Minute)
-			for i := 1; i <= 2; i++ {
-				markUnhealthy(nodes[i], "BadNode")
-				nc := ExpectExists(ctx, env.Client, nodeClaims[i])
-				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
-				nc.StatusConditions().SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonIssued, "rebooting")
-				ExpectApplied(ctx, env.Client, nc)
-				ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nc))
-			}
-		}
-
-		It("should not count nodes rebooting for drift as unhealthy", func() {
-			setup(v1.DisruptionReasonDrifted)
-
-			ExpectSingletonReconciled(ctx, repairController)
-			cmds := queue.GetCommands()
-			Expect(cmds).To(HaveLen(1))
-			Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
-		})
-		It("should count nodes rebooting for repair as unhealthy", func() {
-			setup(v1.DisruptionReasonUnhealthy)
-
-			ExpectSingletonReconciled(ctx, repairController)
-			Expect(queue.GetCommands()).To(BeEmpty())
-		})
 	})
 
 	// Ordering is prioritizable — a higher-priority fault repairs before a lower-priority one in the same pass.
