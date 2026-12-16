@@ -87,6 +87,11 @@ type DriftStatus struct {
 // NotDrifted is the DriftStatus for a NodeClaim that has not drifted.
 var NotDrifted = DriftStatus{Action: NoOp}
 
+// RebootForDrift lets disruption reboot a drifted node in place when GetDriftStatus answers RebootNode. It is not a
+// user setting: providers that resolve drift in place set it at startup, before controllers run. While it is false,
+// provider drift is replaced without asking GetDriftStatus at commit time.
+var RebootForDrift bool
+
 // Normalize returns the status core acts on. NoOp is NotDrifted, whatever its Reason. RebootNode and ReplaceNode with
 // a Reason are returned unchanged. Anything else is an error: a missing Action (including the zero value and a Reason
 // without an Action), RebootNode or ReplaceNode without a Reason, and any other Action.
