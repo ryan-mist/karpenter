@@ -712,7 +712,8 @@ var _ = Describe("StaticDrift", func() {
 		var nodes []*corev1.Node
 
 		BeforeEach(func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "drifted"}
+			cloudProvider.Drifted = "drifted"
+			cloudProvider.DriftAction = cloudprovider.RebootNode
 			nodePool.Spec.Replicas = new(int64(3))
 			nodeClaims, nodes = test.NodeClaimsAndNodes(3, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -772,7 +773,7 @@ var _ = Describe("StaticDrift", func() {
 
 			Expect(queue.GetCommands()).To(BeEmpty())
 			Expect(rebooting()).To(BeEmpty())
-			Expect(cloudProvider.DriftStatusCalls).To(BeEmpty())
+			Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
 		})
 		It("should not ask the cloud provider or reboot while the NodePool is backed off", func() {
 			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
@@ -788,7 +789,7 @@ var _ = Describe("StaticDrift", func() {
 
 			Expect(queue.GetCommands()).To(BeEmpty())
 			Expect(rebooting()).To(BeEmpty())
-			Expect(cloudProvider.DriftStatusCalls).To(BeEmpty())
+			Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
 		})
 		It("should respect the Drifted budget for in-place reboots", func() {
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
@@ -803,17 +804,18 @@ var _ = Describe("StaticDrift", func() {
 
 			Expect(queue.GetCommands()).To(BeEmpty())
 			Expect(rebooting()).To(BeEmpty())
-			Expect(cloudProvider.DriftStatusCalls).To(BeEmpty())
+			Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
 		})
 		It("should not disrupt drifted nodes once the cloud provider reports their drift resolved", func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.NoOp}
+			cloudProvider.Drifted = ""
 			applyAndReconcile()
 
 			Expect(queue.GetCommands()).To(BeEmpty())
 			Expect(rebooting()).To(BeEmpty())
 		})
 		It("should replace drifted nodes when the cloud provider can't resolve the drift in place", func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
+			cloudProvider.Drifted = "drifted"
+			cloudProvider.DriftAction = cloudprovider.ReplaceNode
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
 			applyAndReconcile()
 

@@ -17,7 +17,6 @@ limitations under the License.
 package disruption_test
 
 import (
-	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -1181,7 +1180,8 @@ var _ = Describe("Drift", func() {
 	Context("In-Place Remediation", func() {
 		var pod *corev1.Pod
 		BeforeEach(func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "drifted"}
+			cloudProvider.Drifted = "drifted"
+			cloudProvider.DriftAction = cloudprovider.RebootNode
 			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "drifted", "drifted")
 			Expect(nodeClaim.StatusConditions().Clear(v1.ConditionTypeConsolidatable)).To(BeNil())
 			pod = test.Pod()
@@ -1220,7 +1220,7 @@ var _ = Describe("Drift", func() {
 			})
 		})
 		It("should neither reboot nor replace a node whose in-place operation is in progress", func() {
-			cloudProvider.DriftStatusErr = cloudprovider.NewDriftOperationInProgressError(errors.New("operation running"))
+			cloudProvider.DriftOperationsInProgress.Insert(nodeClaim.Name)
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
@@ -1279,10 +1279,10 @@ var _ = Describe("Drift", func() {
 
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)).To(BeNil())
-			Expect(cloudProvider.DriftStatusCalls).To(BeEmpty())
+			Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
 		})
 		It("should not disrupt a drifted node once the cloud provider reports its drift resolved", func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.NoOp}
+			cloudProvider.Drifted = ""
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
@@ -1306,10 +1306,11 @@ var _ = Describe("Drift", func() {
 			Expect(cmds[0].Decision()).To(Equal(disruption.ReplaceDecision))
 			nodeClaim = ExpectExists(ctx, env.Client, nodeClaim)
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)).To(BeNil())
-			Expect(cloudProvider.DriftStatusCalls).To(BeEmpty())
+			Expect(cloudProvider.GetDriftStatusCalls).To(BeEmpty())
 		})
 		It("should replace a drifted node when the cloud provider can't resolve the drift in place", func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
+			cloudProvider.Drifted = "drifted"
+			cloudProvider.DriftAction = cloudprovider.ReplaceNode
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})
