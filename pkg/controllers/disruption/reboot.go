@@ -31,8 +31,10 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 )
 
-// commitReboot hands the candidate to the reboot controller with the disruption reason that committed it, and returns
-// false if it is already rebooting or deleting.
+// commitReboot hands the candidate to the reboot controller and returns false if it is already rebooting or deleting.
+// The reason is written as the DisruptionReason condition, so reboot drain evictions and metrics are attributed to the
+// method that committed the reboot, and the message is written on the Rebooting condition. The drain bound is the
+// candidate's TerminationGracePeriod, falling back to the NodeClaim's; no bound means an unbounded drain.
 func commitReboot(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, clk clock.Clock, candidate *Candidate,
 	reason v1.DisruptionReason, message string) (bool, error) {
 	// Re-read in case cluster state lags the API server.
@@ -63,13 +65,14 @@ func commitReboot(ctx context.Context, kubeClient client.Client, cluster *state.
 		}
 	}
 	stored = nodeClaim.DeepCopy()
-	// Attribute reboot drain evictions to the disruption reason.
+	// Attribute reboot drain evictions to the committing method.
 	nodeClaim.StatusConditions(status.WithClock(clk)).SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
 	nodeClaim.StatusConditions(status.WithClock(clk)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, message)
 	if err := kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, err
 	}
-	// Make the reboot visible before the informer catches up.
+	// Make the reboot visible before the informer catches up, so the next pass counts it against the budget and
+	// excludes it from candidates.
 	cluster.UpdateNodeClaim(nodeClaim)
 	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim), "reason", reason).Info("committed node reboot")
 	return true, nil

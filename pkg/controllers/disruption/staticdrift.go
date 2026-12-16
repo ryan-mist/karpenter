@@ -18,9 +18,11 @@ package disruption
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/samber/lo"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,8 +40,8 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
 
-// StaticDrift is a subreconciler that deletes drifted static candidates, or reboots them when the cloud provider
-// resolves their drift in place.
+// StaticDrift is a subreconciler that replaces drifted static candidates, or reboots them in place when the cloud
+// provider resolves their drift that way.
 type StaticDrift struct {
 	kubeClient    client.Client
 	cluster       *state.Cluster
@@ -50,8 +52,8 @@ type StaticDrift struct {
 	backoff       *nodepoolbackoff.State
 }
 
-func NewStaticDrift(kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, cloudprovider cloudprovider.CloudProvider, recorder events.Recorder,
-	clk clock.Clock, backoff *nodepoolbackoff.State) *StaticDrift {
+func NewStaticDrift(kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner, cloudprovider cloudprovider.CloudProvider,
+	recorder events.Recorder, clk clock.Clock, backoff *nodepoolbackoff.State) *StaticDrift {
 	return &StaticDrift{
 		kubeClient:    kubeClient,
 		cluster:       cluster,
@@ -174,24 +176,21 @@ func (d *StaticDrift) rebootCommands(ctx context.Context, candidates []*Candidat
 		if len(cmds) >= budget {
 			break
 		}
-		action, err := driftAction(ctx, d.cloudprovider, c)
-		if err != nil {
-			logDriftActionError(ctx, err, "skipping static drift candidate")
+		driftStatus, ok := resolveDriftStatus(ctx, d.cloudprovider, c)
+		if !ok {
 			continue
 		}
-		switch action {
-		case cloudprovider.NoOp:
-			continue
-		case cloudprovider.RebootNode:
+		if driftStatus.Action == cloudprovider.RebootNode {
 			// Other NodePools don't depend on this one, and returning an error would discard their commands while keeping the
 			// limits.nodes slots they reserved.
-			cmd, err := rebootForDrift(ctx, d.kubeClient, d.cluster, d.clock, c)
+			committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, c, d.Reason(),
+				fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
 			if err != nil {
-				log.FromContext(ctx).Error(err, "skipping static drift candidate, failed committing reboot")
+				log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).Error(err, "skipping static drift candidate, failed committing reboot")
 				continue
 			}
-			if cmd != nil {
-				cmds = append(cmds, *cmd)
+			if committed {
+				cmds = append(cmds, rebootCommand(c))
 			}
 			continue
 		}

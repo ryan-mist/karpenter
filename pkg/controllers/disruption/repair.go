@@ -157,18 +157,16 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		candidate.TerminationGracePeriod = effectiveDrainBound(candidate, candidate.RepairPolicyResult)
 		// Reboot is in-place, so skip replacement and termination paths.
 		if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode {
-			committed, err := r.commitReboot(ctx, candidate)
+			committed, err := commitReboot(ctx, r.kubeClient, r.cluster, r.clock, candidate, r.Reason(),
+				fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
 			if err != nil {
 				return []Command{}, err
 			}
 			if !committed {
 				continue
 			}
-			return []Command{{
-				Candidates:          []*Candidate{candidate},
-				PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-				Reboot:              true,
-			}}, nil
+			r.rebootHistory.RecordCommittedReboot(candidate.NodeClaim.UID)
+			return []Command{rebootCommand(candidate)}, nil
 		}
 		terminateFirstEnabled := options.FromContext(ctx).FeatureGates.TerminateFirstRepair
 
@@ -260,16 +258,6 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		}}, nil
 	}
 	return []Command{}, nil
-}
-
-// commitReboot hands the candidate to the reboot controller and records the committed reboot in the repair history.
-func (r *Repair) commitReboot(ctx context.Context, candidate *Candidate) (bool, error) {
-	committed, err := commitReboot(ctx, r.kubeClient, r.cluster, r.clock, candidate, r.Reason(),
-		fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
-	if committed {
-		r.rebootHistory.RecordCommittedReboot(candidate.NodeClaim.UID)
-	}
-	return committed, err
 }
 
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node

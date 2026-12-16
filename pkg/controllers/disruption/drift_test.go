@@ -1201,7 +1201,7 @@ var _ = Describe("Drift", func() {
 			cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
 			Expect(cond.IsTrue()).To(BeTrue())
 			Expect(cond.Reason).To(Equal(v1.RebootReasonRequested))
-			Expect(cond.Message).To(Equal("rebooting for Drifted/drifted"))
+			Expect(cond.Message).To(Equal("rebooting to resolve drift (drifted)"))
 			Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason).Reason).To(Equal(string(v1.DisruptionReasonDrifted)))
 			Expect(nodeClaim.Annotations).ToNot(HaveKey(v1.RebootTerminationGracePeriodAnnotationKey))
 			ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 1, map[string]string{
