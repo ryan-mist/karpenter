@@ -117,7 +117,7 @@ func (s DriftStatus) Drifted() bool {
 }
 
 // IsMoreDisruptiveThan returns whether the action is more disruptive than another action.
-// It panics if either action is unsupported.
+// It panics if either action is unsupported. NoOp is not a disruption, so ranking it panics too.
 func (a DisruptionAction) IsMoreDisruptiveThan(other DisruptionAction) bool {
 	return disruptionActionRank(a) > disruptionActionRank(other)
 }
