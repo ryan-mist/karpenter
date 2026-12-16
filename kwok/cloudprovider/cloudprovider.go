@@ -210,7 +210,7 @@ func (c CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePo
 
 // Return nothing since there's no cloud provider drift.
 func (c CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
-	return cloudprovider.DriftStatus{Action: cloudprovider.NoOp}, nil
+	return cloudprovider.NotDrifted, nil
 }
 
 // Reboot simulates an in-place restart. KWOK has no instance to restart, so it gives the Node a new boot ID,
