@@ -118,7 +118,7 @@ func (c *CloudProvider) Reset() {
 			ConditionStatus:        corev1.ConditionFalse,
 			TolerationDuration:     30 * time.Minute,
 			TerminationGracePeriod: lo.ToPtr(time.Duration(0)),
-			Action:                 cloudprovider.Replace,
+			Action:                 cloudprovider.ReplaceNode,
 		},
 	}
 }

@@ -1181,7 +1181,7 @@ var _ = Describe("Drift", func() {
 	Context("In-Place Remediation", func() {
 		var pod *corev1.Pod
 		BeforeEach(func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Reboot, Reason: "drifted"}
+			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "drifted"}
 			nodeClaim.StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, "drifted", "drifted")
 			Expect(nodeClaim.StatusConditions().Clear(v1.ConditionTypeConsolidatable)).To(BeNil())
 			pod = test.Pod()
@@ -1309,7 +1309,7 @@ var _ = Describe("Drift", func() {
 			Expect(cloudProvider.DriftStatusCalls).To(BeEmpty())
 		})
 		It("should replace a drifted node when the cloud provider can't resolve the drift in place", func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 			ExpectApplied(ctx, env.Client, nodeClaim, node, nodePool, pod)
 			ExpectManualBinding(ctx, env.Client, pod, node)
 			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, []*corev1.Node{node}, []*v1.NodeClaim{nodeClaim})

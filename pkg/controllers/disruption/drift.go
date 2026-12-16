@@ -112,7 +112,7 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		switch action {
 		case cloudprovider.NoOp:
 			continue
-		case cloudprovider.Reboot:
+		case cloudprovider.RebootNode:
 			cmd, err := rebootForDrift(ctx, d.kubeClient, d.cluster, d.clock, candidate)
 			if err != nil {
 				return []Command{}, err
@@ -177,7 +177,7 @@ func (d *Drift) ConsolidationType() string {
 // provider answers NoOp once the drift is resolved, even while the Drifted condition hasn't been cleared yet.
 func driftAction(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DisruptionAction, error) {
 	if coreDriftReasons.Has(cloudprovider.DriftReason(candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason)) {
-		return cloudprovider.Replace, nil
+		return cloudprovider.ReplaceNode, nil
 	}
 	driftStatus, err := cloudProvider.GetDriftStatus(ctx, candidate.NodeClaim)
 	if err != nil {

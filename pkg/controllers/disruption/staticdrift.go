@@ -182,7 +182,7 @@ func (d *StaticDrift) rebootCommands(ctx context.Context, candidates []*Candidat
 		switch action {
 		case cloudprovider.NoOp:
 			continue
-		case cloudprovider.Reboot:
+		case cloudprovider.RebootNode:
 			// Other NodePools don't depend on this one, and returning an error would discard their commands while keeping the
 			// limits.nodes slots they reserved.
 			cmd, err := rebootForDrift(ctx, d.kubeClient, d.cluster, d.clock, c)

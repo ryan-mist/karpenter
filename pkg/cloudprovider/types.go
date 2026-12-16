@@ -67,10 +67,10 @@ type DisruptionAction string
 const (
 	// NoOp means no disruption is needed. It is only valid in a DriftStatus; repair policies must not use it
 	NoOp DisruptionAction = "NoOp"
-	// Reboot requests recovery of the existing Node through the provider reboot lifecycle.
-	Reboot DisruptionAction = "Reboot"
-	// Replace requests replacement of the Node.
-	Replace DisruptionAction = "Replace"
+	// RebootNode requests recovery of the existing Node through the provider reboot lifecycle.
+	RebootNode DisruptionAction = "RebootNode"
+	// ReplaceNode requests replacement of the Node.
+	ReplaceNode DisruptionAction = "ReplaceNode"
 )
 
 // IsMoreDisruptiveThan returns whether the action is more disruptive than another action.
@@ -81,9 +81,9 @@ func (a DisruptionAction) IsMoreDisruptiveThan(other DisruptionAction) bool {
 
 func disruptionActionRank(action DisruptionAction) int {
 	switch action {
-	case Replace:
+	case ReplaceNode:
 		return 1
-	case Reboot:
+	case RebootNode:
 		return 0
 	default:
 		panic(fmt.Sprintf("unsupported disruption action %q", action))
@@ -143,7 +143,7 @@ type CloudProvider interface {
 	// even those with no offerings available.
 	GetInstanceTypes(context.Context, *v1.NodePool) ([]*InstanceType, error)
 	// GetDriftStatus returns whether a NodeClaim has drifted from the provisioning requirements it is tied to, why,
-	// and how Karpenter should resolve it. Providers that do not support in-place drift remediation never return Reboot.
+	// and how Karpenter should resolve it. Providers that do not support in-place drift remediation never return RebootNode.
 	// While an in-place operation for the NodeClaim is still running, it returns a *DriftOperationInProgressError.
 	GetDriftStatus(context.Context, *v1.NodeClaim) (DriftStatus, error)
 	// Reboot restarts the instance backing the NodeClaim in place without terminating it.

@@ -137,7 +137,7 @@ var _ = BeforeEach(func() {
 	cloudProvider.Reset()
 	cloudProvider.InstanceTypes = fake.InstanceTypesAssorted()
 	// Drift asks the cloud provider how to resolve a Drifted NodeClaim, so specs drift NodeClaims from the provider side.
-	cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+	cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 	clusterCost.Reset()
 	ExpectSingletonReconciled(ctx, pricingController)
 

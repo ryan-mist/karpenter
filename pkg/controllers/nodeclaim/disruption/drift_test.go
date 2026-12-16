@@ -76,7 +76,7 @@ var _ = Describe("Drift", func() {
 	DescribeTable(
 		"Drift",
 		func(isNodeClaimManaged bool) {
-			cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+			cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 			if !isNodeClaimManaged {
 				nodeClaim.Spec.NodeClassRef = &v1.NodeClassReference{
 					Group: "karpenter.test.sh",
@@ -178,7 +178,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
 	})
 	It("should detect static drift before cloud provider drift", func() {
-		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 		nodePool.Annotations = lo.Assign(nodePool.Annotations, map[string]string{
 			v1.NodePoolHashAnnotationKey:        "test-123456789",
 			v1.NodePoolHashVersionAnnotationKey: v1.NodePoolHashVersion,
@@ -195,7 +195,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(string(disruption.NodePoolDrifted)))
 	})
 	It("should detect node requirement drift before cloud provider drift", func() {
-		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 		nodePool.Spec.Template.Spec.Requirements = []v1.NodeSelectorRequirementWithMinValues{
 			{
 				Key:      corev1.LabelInstanceTypeStable,
@@ -210,7 +210,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason).To(Equal(string(disruption.RequirementsDrifted)))
 	})
 	It("should detect drift with the cloud provider reason when the cloud provider resolves it in place", func() {
-		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Reboot, Reason: "drifted"}
+		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "drifted"}
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
 
@@ -248,7 +248,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
 	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is unknown", func() {
-		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 		nodeClaim.StatusConditions().SetUnknown(v1.ConditionTypeLaunched)
@@ -260,7 +260,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
 	It("should remove the status condition from the nodeClaim when the nodeClaim launch condition is false", func() {
-		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 		nodeClaim.StatusConditions().SetTrue(v1.ConditionTypeDrifted)
 		ExpectApplied(ctx, env.Client, nodePool, nodeClaim, node)
 		nodeClaim.StatusConditions().SetFalse(v1.ConditionTypeLaunched, "LaunchFailed", "LaunchFailed")
@@ -272,7 +272,7 @@ var _ = Describe("Drift", func() {
 		Expect(nodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted)).To(BeNil())
 	})
 	It("should not detect drift if the nodePool does not exist", func() {
-		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+		cp.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 		ExpectApplied(ctx, env.Client, nodeClaim)
 		ExpectObjectReconciled(ctx, env.Client, nodeClaimDisruptionController, nodeClaim)
 

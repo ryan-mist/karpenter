@@ -52,7 +52,7 @@ type compiledPolicy struct {
 }
 
 // supportedRepairActions are the repair actions node repair can perform.
-var supportedRepairActions = sets.New(cloudprovider.Replace, cloudprovider.Reboot)
+var supportedRepairActions = sets.New(cloudprovider.ReplaceNode, cloudprovider.RebootNode)
 
 // RepairPolicyMatcher validates and evaluates provider repair policies.
 type RepairPolicyMatcher struct {
@@ -143,11 +143,11 @@ func newRepairPolicyMatcher(policies []cloudprovider.RepairPolicy, supportedActi
 
 	if !hasFallbackPolicy {
 		errs = multierr.Append(errs, fmt.Errorf("repair policy set must define one default fallback"))
-	} else if fallbackPolicy.Action != cloudprovider.Replace {
+	} else if fallbackPolicy.Action != cloudprovider.ReplaceNode {
 		errs = multierr.Append(errs, fmt.Errorf(
 			"default fallback policy %+v must use action %q",
 			fallbackPolicy.RepairPolicy,
-			cloudprovider.Replace,
+			cloudprovider.ReplaceNode,
 		))
 	}
 	if errs != nil {

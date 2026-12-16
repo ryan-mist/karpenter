@@ -712,7 +712,7 @@ var _ = Describe("StaticDrift", func() {
 		var nodes []*corev1.Node
 
 		BeforeEach(func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Reboot, Reason: "drifted"}
+			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: "drifted"}
 			nodePool.Spec.Replicas = new(int64(3))
 			nodeClaims, nodes = test.NodeClaimsAndNodes(3, v1.NodeClaim{
 				ObjectMeta: metav1.ObjectMeta{
@@ -813,7 +813,7 @@ var _ = Describe("StaticDrift", func() {
 			Expect(rebooting()).To(BeEmpty())
 		})
 		It("should replace drifted nodes when the cloud provider can't resolve the drift in place", func() {
-			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.Replace, Reason: "drifted"}
+			cloudProvider.DriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: "drifted"}
 			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
 			applyAndReconcile()
 
