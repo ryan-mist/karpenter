@@ -612,7 +612,6 @@ var _ = Describe("Static Deprovisioning Controller", func() {
 
 					ExpectObjectReconciled(ctx, env.Client, controller, nodePool)
 
-					// The rebooting node has no workload left, so it goes instead of a workload node.
 					remainingNodeClaims := &v1.NodeClaimList{}
 					Expect(env.Client.List(ctx, remainingNodeClaims)).To(Succeed())
 					Expect(remainingNodeClaims.Items).To(HaveLen(2))

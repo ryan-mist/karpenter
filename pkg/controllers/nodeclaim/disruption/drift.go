@@ -44,10 +44,6 @@ const (
 	InstanceTypeNotFound cloudprovider.DriftReason = "InstanceTypeNotFound"
 )
 
-// driftOperationInProgressRequeue is how long a NodeClaim waits before drift is checked again while the cloud provider
-// can't yet confirm the outcome of the in-place operation it started to resolve the drift.
-const driftOperationInProgressRequeue = time.Minute
-
 // invalidDriftStatusError is a cloud provider drift status that DriftStatus.Normalize rejects.
 type invalidDriftStatusError struct {
 	error
@@ -74,13 +70,11 @@ func (d *Drift) Reconcile(ctx context.Context, nodePool *v1.NodePool, nodeClaim 
 		return reconcile.Result{}, nil
 	}
 	driftedReason, err := d.isDrifted(ctx, nodePool, nodeClaim)
-	// The provider is still resolving the drift in place, so the drift state stays as it is until the outcome is known.
 	if cloudprovider.IsDriftOperationInProgressError(err) {
 		log.FromContext(ctx).V(1).WithValues("reason", err.Error()).Info("keeping drift status condition, in-place operation in progress")
-		return reconcile.Result{RequeueAfter: driftOperationInProgressRequeue}, nil
+		return reconcile.Result{RequeueAfter: time.Minute}, nil
 	}
-	// The provider returned a status core can't act on. Clearing the condition would hide drift the provider may still
-	// report once it fixes the status, so the drift state stays as it is and disruption skips the NodeClaim meanwhile.
+	// Clearing the condition would hide drift the provider may still report once it fixes the status, so keep it as is.
 	if invalidErr := (*invalidDriftStatusError)(nil); errors.As(err, &invalidErr) {
 		log.FromContext(ctx).Error(invalidErr, "ignoring invalid cloud provider drift status")
 		return reconcile.Result{RequeueAfter: 5 * time.Minute}, nil

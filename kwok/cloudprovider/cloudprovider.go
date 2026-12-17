@@ -208,7 +208,7 @@ func (c CloudProvider) GetInstanceTypes(ctx context.Context, nodePool *v1.NodePo
 	return c.instanceTypes, nil
 }
 
-// Return nothing since there's no cloud provider drift.
+// Return NotDrifted since there's no cloud provider drift.
 func (c CloudProvider) GetDriftStatus(ctx context.Context, nodeClaim *v1.NodeClaim) (cloudprovider.DriftStatus, error) {
 	return cloudprovider.NotDrifted, nil
 }

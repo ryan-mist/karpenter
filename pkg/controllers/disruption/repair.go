@@ -262,9 +262,9 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
-// toleration. A node rebooting to resolve drift isn't counted as unhealthy, since the reboot itself takes it NotReady
-// and a drift rollout would otherwise halt repair. Repair reboots still count, so a failing repair wave still trips the
-// breaker. The threshold rounds up so one unhealthy node does not halt repair in small pools.
+// toleration. A node rebooting for drift isn't counted, since the reboot itself takes it NotReady and a drift rollout
+// would otherwise halt repair; repair reboots still count. The threshold rounds up so one unhealthy node does not halt
+// repair in small pools.
 func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}
@@ -283,7 +283,6 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 		if !lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
 			continue
 		}
-		// Only matching nodes need their NodeClaim, so the lookup stays proportional to the unhealthy count.
 		nodeClaims, err := nodeutils.GetNodeClaims(ctx, r.kubeClient, node)
 		if err != nil {
 			return nil, err
@@ -303,9 +302,8 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 	return tripped, nil
 }
 
-// isDriftReboot returns whether the node is rebooting, or re-initializing after a reboot, that drift committed. The
-// disruption controller clears DisruptionReason once the reboot ends and the node initializes, so this covers the
-// reboot itself and the re-initialization after it.
+// isDriftReboot returns whether drift committed the node's reboot and the node hasn't re-initialized since. The
+// disruption controller only clears DisruptionReason once the node initializes, so it still names the method.
 func isDriftReboot(node *corev1.Node, nodeClaim *v1.NodeClaim) bool {
 	reason := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
 	if !reason.IsTrue() || reason.Reason != string(v1.DisruptionReasonDrifted) {

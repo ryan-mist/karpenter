@@ -51,7 +51,6 @@ const amiDrift cloudprovider.DriftReason = "AMIDrift"
 
 var rebootDriftStatus = cloudprovider.DriftStatus{Action: cloudprovider.RebootNode, Reason: amiDrift}
 
-// rebootingNodeClaims returns the names of the NodeClaims with a committed reboot.
 func rebootingNodeClaims() []string {
 	GinkgoHelper()
 	return lo.FilterMap(ExpectNodeClaims(ctx, env.Client), func(nc *v1.NodeClaim, _ int) (string, bool) {
@@ -59,7 +58,7 @@ func rebootingNodeClaims() []string {
 	})
 }
 
-// driftedNodeClaimsAndNodes returns n NodeClaims and Nodes in the NodePool, marked drifted for a provider reason.
+// driftedNodeClaimsAndNodes returns n NodeClaims and Nodes drifted for a provider reason.
 func driftedNodeClaimsAndNodes(n int, nodePool *v1.NodePool) ([]*v1.NodeClaim, []*corev1.Node) {
 	nodeClaims, nodes := test.NodeClaimsAndNodes(n, v1.NodeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -130,8 +129,7 @@ func computeCommands(method disruption.Method) ([]disruption.Command, error) {
 	return method.ComputeCommands(ctx, budgets, candidates...)
 }
 
-// computeCommandsInOrder runs the method directly on the candidates, with the ones first matches ahead of the rest, so
-// the order the method sees them in is fixed.
+// computeCommandsInOrder runs the method directly with the candidates first matches ahead, to fix the order.
 func computeCommandsInOrder(method disruption.Method, first func(*disruption.Candidate) bool) []disruption.Command {
 	GinkgoHelper()
 	budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, method.Reason())
@@ -152,7 +150,6 @@ func driftedEarlier(nodeClaim *v1.NodeClaim) {
 		v1.ConditionTypeDrifted, string(amiDrift), string(amiDrift))
 }
 
-// enableRebootForDrift sets the provider-owned switch for the current spec.
 func enableRebootForDrift() {
 	cloudprovider.RebootForDrift = true
 	DeferCleanup(func() { cloudprovider.RebootForDrift = false })
@@ -181,7 +178,6 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		result := ExpectSingletonReconciled(ctx, disruptionController)
 		Expect(result.RequeueAfter).To(Equal(singleton.RequeueImmediately))
 
-		// Reboot is in-place: nothing is queued, no replacement is launched and the node isn't tainted or deleted.
 		Expect(queue.GetCommands()).To(BeEmpty())
 		Expect(ExpectNodeClaims(ctx, env.Client)).To(HaveLen(1))
 		Expect(ExpectExists(ctx, env.Client, nodes[0]).Spec.Taints).ToNot(ContainElement(v1.DisruptedNoScheduleTaint))
@@ -247,7 +243,6 @@ var _ = Describe("Drift In-Place Reboot", func() {
 	DescribeTable("should skip a candidate whose drift status errors and move on to the next one",
 		func(inProgress bool) {
 			nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
-			// The first candidate drifted earlier, so it's evaluated first.
 			driftedEarlier(nodeClaims[0])
 			if inProgress {
 				cloudProvider.DriftOperationsInProgress.Insert(nodeClaims[0].Name)
@@ -291,7 +286,7 @@ var _ = Describe("Drift In-Place Reboot", func() {
 		func(reason cloudprovider.DriftReason) {
 			nodeClaims, nodes := driftedNodeClaimsAndNodes(1, nodePool)
 			nodeClaims[0].StatusConditions().SetTrueWithReason(v1.ConditionTypeDrifted, string(reason), string(reason))
-			// A reboot can't resolve drift from the NodePool, so the provider's answer must not matter.
+			// A reboot can't resolve core-detected drift, so the provider's answer must not matter.
 			cloudProvider.DriftStatuses[nodeClaims[0].Name] = rebootDriftStatus
 			applyAndInitialize(nodePool, nodeClaims, nodes)
 
@@ -433,7 +428,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		for _, nc := range nodeClaims {
 			Expect(ExpectExists(ctx, env.Client, nc).StatusConditions().Get(v1.ConditionTypeDisruptionReason).Reason).To(Equal(string(v1.DisruptionReasonDrifted)))
 		}
-		// Nothing was reserved against limits.nodes: the one slot a limit of 4 leaves is still free.
+		// Reboots reserve no limits.nodes slot.
 		Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 4, 1)).To(Equal(int64(1)))
 		ExpectMetricCounterValue(disruption.DecisionsPerformedTotal, 3, map[string]string{
 			"decision":          string(disruption.RebootDecision),
@@ -505,7 +500,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 			}
 		},
 		Entry("mostly reboots", 4, 1),
-		// Leaves two replacements after a reboot, so replacements only get the budget the reboot leaves.
+		// Replacements get only the budget the reboots leave.
 		Entry("mostly replacements", 3, 2),
 	)
 	It("should reboot one candidate and block the replacement of another at the node limit", func() {
@@ -565,16 +560,15 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 
 			Expect(cloudProvider.GetDriftStatusCalls).To(HaveLen(wantCalls))
 			Expect(cmds).To(HaveLen(wantCmds))
-			// Every replacement is one of the candidates the provider was asked about.
 			for _, cmd := range cmds {
 				Expect(cloudProvider.GetDriftStatusCalls).To(ContainElement(cmd.Candidates[0].NodeClaim.Name))
 			}
 			Expect(rebootingNodeClaims()).To(BeEmpty())
 		},
-		// The replacements can only be reported blocked, so they don't count toward the asks, but the calls stop at
-		// twice the budget.
+		// At the limit the replacements can only be reported blocked, so they don't count and the calls stop at twice the
+		// budget.
 		Entry("at the node limit", int64(6), false, 4, 0),
-		// Below the limit, or with terminate-first, the replacements can be acted on, so each answer counts.
+		// Below the limit or with terminate-first, each answer counts.
 		Entry("below the node limit", int64(8), false, 2, 2),
 		Entry("at the node limit with terminate-first", int64(6), true, 2, 2),
 	)

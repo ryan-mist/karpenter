@@ -104,7 +104,7 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		if !ok {
 			continue
 		}
-		// An in-place reboot keeps the node, so it needs no rescheduling simulation or replacement.
+		// Reboot is in-place, so skip the rescheduling simulation and replacement.
 		if driftStatus.Action == cloudprovider.RebootNode {
 			committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, candidate, d.Reason(),
 				fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
@@ -163,12 +163,10 @@ var coreDriftReasons = sets.New(
 	string(nodeclaimdisruption.InstanceTypeNotFound),
 )
 
-// resolveDriftStatus returns how to resolve the candidate's drift, and false when the candidate should be skipped this
-// pass. The Drifted condition can lag, so for provider-detected drift the provider is asked again at commit time:
-// an error (including an in-place operation whose outcome the provider can't confirm yet), a NoOp or an invalid status
-// skips the candidate. The drift subcontroller clears the condition after a NoOp, and keeps it after an error or an
-// invalid status, which it reports. Drift that core detected itself is replaced without asking the provider, and so is
-// all drift when the provider hasn't set cloudprovider.RebootForDrift.
+// resolveDriftStatus returns how to resolve the candidate's drift, and false to skip the candidate this pass. The
+// Drifted condition can lag, so the provider is asked again at commit time, and an error, an in-progress operation, a
+// NoOp or an invalid status skips the candidate. Core-detected drift, and all drift unless cloudprovider.RebootForDrift
+// is set, is replaced without asking the provider.
 func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
 	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
 	if !cloudprovider.RebootForDrift || coreDriftReasons.Has(reason) {
@@ -192,7 +190,7 @@ func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudPr
 	return driftStatus, driftStatus.Drifted()
 }
 
-// rebootCommand records a committed reboot. The reboot controller already owns it, so the queue only records it.
+// rebootCommand returns the command recording a committed reboot.
 func rebootCommand(candidate *Candidate) Command {
 	return Command{
 		Candidates:          []*Candidate{candidate},
