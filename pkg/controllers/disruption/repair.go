@@ -25,10 +25,8 @@ import (
 	"time"
 
 	opmetrics "github.com/awslabs/operatorpkg/metrics"
-	"github.com/awslabs/operatorpkg/status"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +41,7 @@ import (
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
+	nodeutils "sigs.k8s.io/karpenter/pkg/utils/node"
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
@@ -245,18 +244,16 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 		candidate.TerminationGracePeriod = effectiveDrainBound(candidate.NodeClaim, candidate.RepairPolicyResult)
 		// Reboot is in-place, so skip replacement and termination paths.
 		if candidate.RepairPolicyResult.Action == cloudprovider.RebootNode {
-			committed, err := r.commitReboot(ctx, candidate)
+			committed, err := commitReboot(ctx, r.kubeClient, r.cluster, r.clock, candidate, r.Reason(),
+				fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
 			if err != nil {
 				return []Command{}, err
 			}
 			if !committed {
 				continue
 			}
-			return []Command{{
-				Candidates:          []*Candidate{candidate},
-				PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-				Reboot:              true,
-			}}, nil
+			r.rebootHistory.RecordCommittedReboot(candidate.NodeClaim.UID)
+			return []Command{rebootCommand(candidate)}, nil
 		}
 		terminateFirstEnabled := options.FromContext(ctx).FeatureGates.TerminateFirstRepair
 
@@ -351,49 +348,11 @@ func (r *Repair) computeCommands(ctx context.Context, disruptionBudgetMapping ma
 	return []Command{}, nil
 }
 
-// commitReboot hands the candidate to the reboot controller and returns false if it is already rebooting or deleting.
-func (r *Repair) commitReboot(ctx context.Context, candidate *Candidate) (bool, error) {
-	// Re-read in case cluster state lags the API server.
-	nodeClaim := &v1.NodeClaim{}
-	if err := r.kubeClient.Get(ctx, client.ObjectKeyFromObject(candidate.NodeClaim), nodeClaim); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting).IsTrue() || !nodeClaim.DeletionTimestamp.IsZero() {
-		return false, nil
-	}
-	tgp := repairDrainBound(nodeClaim, candidate.RepairPolicyResult)
-	stored := nodeClaim.DeepCopy()
-	if tgp != nil {
-		nodeClaim.Annotations = lo.Assign(nodeClaim.Annotations, map[string]string{
-			v1.RebootTerminationGracePeriodAnnotationKey: tgp.String(),
-		})
-	} else {
-		// A previous reboot may have left a bound behind.
-		delete(nodeClaim.Annotations, v1.RebootTerminationGracePeriodAnnotationKey)
-	}
-	if !equality.Semantic.DeepEqual(stored.Annotations, nodeClaim.Annotations) {
-		if err := r.kubeClient.Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-			return false, err
-		}
-	}
-	stored = nodeClaim.DeepCopy()
-	// Attribute reboot drain evictions to repair.
-	nodeClaim.StatusConditions(status.WithClock(r.clock)).SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(r.Reason()), string(r.Reason()))
-	nodeClaim.StatusConditions(status.WithClock(r.clock)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested,
-		fmt.Sprintf("rebooting for %s/%s", candidate.RepairPolicyResult.Condition, candidate.RepairPolicyResult.Reason))
-	if err := r.kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {
-		return false, err
-	}
-	// Make the reboot visible before the informer catches up.
-	r.cluster.UpdateNodeClaim(nodeClaim)
-	r.rebootHistory.RecordCommittedReboot(nodeClaim.UID)
-	log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(nodeClaim)).Info("committed node reboot")
-	return true, nil
-}
-
 // breakerTrippedPools returns the NodePools whose unhealthy-node fraction exceeds repairUnhealthyThreshold. A node
 // counts as unhealthy as soon as one of its current conditions matches the provider policy set, regardless of policy
-// toleration. The threshold rounds up so one unhealthy node does not halt repair in small pools.
+// toleration. A node rebooting for drift isn't counted, since the reboot itself takes it NotReady and a drift rollout
+// would otherwise halt repair; repair reboots still count. The threshold rounds up so one unhealthy node does not halt
+// repair in small pools.
 func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, error) {
 	// TODO: cache unhealthy node counts by NodePool from Node updates instead of recalculating them on every repair pass.
 	nodeList := &corev1.NodeList{}
@@ -409,7 +368,14 @@ func (r *Repair) breakerTrippedPools(ctx context.Context) (map[string]bool, erro
 			continue
 		}
 		total[nodePool]++
-		if lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+		if !lo.SomeBy(node.Status.Conditions, r.policyMatcher.Matches) {
+			continue
+		}
+		nodeClaims, err := nodeutils.GetNodeClaims(ctx, r.kubeClient, node)
+		if err != nil {
+			return nil, err
+		}
+		if !lo.SomeBy(nodeClaims, func(nc *v1.NodeClaim) bool { return isDriftReboot(node, nc) }) {
 			unhealthy[nodePool]++
 		}
 	}
@@ -444,6 +410,18 @@ func (r *Repair) holdBack(c *Candidate, reason opmetrics.Value, evts ...events.E
 func (r *Repair) endPass() {
 	r.cluster.UpdateRepairBlockedReasons(r.blocked)
 	r.blocked = map[string]string{}
+}
+
+// isDriftReboot returns whether drift committed the node's reboot and the node hasn't re-initialized since. The
+// disruption controller only clears DisruptionReason once the node initializes, so it still names the method.
+func isDriftReboot(node *corev1.Node, nodeClaim *v1.NodeClaim) bool {
+	reason := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
+	if !reason.IsTrue() || reason.Reason != string(v1.DisruptionReasonDrifted) {
+		return false
+	}
+	rebooting := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
+	return rebooting.IsTrue() ||
+		(rebooting.IsFalse() && rebooting.Reason == v1.RebootReasonSucceeded && node.Labels[v1.NodeInitializedLabelKey] != "true")
 }
 
 // effectiveDrainBound returns the drain bound for the candidate's NodeClaim, carried on the Command and applied by the
