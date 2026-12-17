@@ -87,16 +87,4 @@ var (
 		[]opmetrics.Label{metrics.DisruptionReason},
 		opmetrics.Beta,
 	)
-	// Counts reboots that succeeded but whose node still hadn't initialized one observation window later.
-	RebootUninitializedTotal = opmetrics.NewPrometheusCounter(
-		crmetrics.Registry,
-		prometheus.CounterOpts{
-			Namespace: metrics.Namespace,
-			Subsystem: metrics.NodeSubsystem,
-			Name:      "reboot_uninitialized_total",
-			Help:      "Number of successful reboots whose node had not initialized one observation window after the reboot succeeded. Such a node keeps counting against disruption budgets.",
-		},
-		[]opmetrics.Label{},
-		opmetrics.Beta,
-	)
 )

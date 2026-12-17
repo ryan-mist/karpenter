@@ -29,7 +29,6 @@ import (
 
 	"github.com/awslabs/operatorpkg/reasonable"
 	"github.com/awslabs/operatorpkg/status"
-	"github.com/patrickmn/go-cache"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -66,8 +65,6 @@ const (
 	// Minimum graceful drain window, including forceful reboots, to catch late pod bindings.
 	// Mirrors the minimum-drain behavior from kubernetes-sigs/karpenter#2709.
 	minDrainTime = 5 * time.Second
-	// How long a reboot episode whose node never initialized is remembered, so it is counted once.
-	uninitializedTTL = 24 * time.Hour
 )
 
 // Controller drives the reboot lifecycle for NodeClaims carrying an active Rebooting condition.
@@ -82,10 +79,6 @@ type Controller struct {
 	// Process-local; a restart re-seeds the timeout in reconcileRequested.
 	issuanceStartedMu sync.Mutex
 	issuanceStarted   map[types.UID]time.Time
-
-	// Reboot episodes already reported as uninitialized after success. Process-local, so a restart may count an
-	// episode again.
-	uninitialized *cache.Cache
 }
 
 func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider cloudprovider.CloudProvider, t *terminator.Terminator, recorder events.Recorder) *Controller {
@@ -96,7 +89,6 @@ func NewController(clk clock.Clock, kubeClient client.Client, cloudProvider clou
 		terminator:      t,
 		recorder:        recorder,
 		issuanceStarted: map[types.UID]time.Time{},
-		uninitialized:   cache.New(uninitializedTTL, time.Hour),
 	}
 }
 
@@ -123,14 +115,8 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (re
 	}
 
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
-	if cond == nil {
-		return reconcile.Result{}, nil
-	}
-	if cond.IsFalse() && cond.Reason == v1.RebootReasonSucceeded {
-		return c.reconcileSucceeded(ctx, nodeClaim), nil
-	}
-	// Only active reboots are driven here.
-	if !cond.IsTrue() {
+	// Only active reboots are reconciled here.
+	if cond == nil || !cond.IsTrue() {
 		return reconcile.Result{}, nil
 	}
 	// Deleting NodeClaims are handled by termination.
@@ -171,29 +157,6 @@ func (c *Controller) Reconcile(ctx context.Context, nodeClaim *v1.NodeClaim) (re
 	default:
 		return reconcile.Result{}, nil
 	}
-}
-
-// reconcileSucceeded reports a node that rebooted successfully but still hasn't initialized one observation window
-// after the reboot succeeded. Such a node keeps counting against its NodePool's disruption budgets and is excluded
-// from most disruption, so it is made visible rather than left to hold the budget silently.
-func (c *Controller) reconcileSucceeded(ctx context.Context, nodeClaim *v1.NodeClaim) reconcile.Result {
-	if !nodeClaim.DeletionTimestamp.IsZero() || nodeClaim.StatusConditions().Get(v1.ConditionTypeInitialized).IsTrue() {
-		return reconcile.Result{}
-	}
-	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeRebooting)
-	if remaining := cond.LastTransitionTime.Add(observationWindow).Sub(c.clock.Now()); remaining > 0 {
-		return reconcile.Result{RequeueAfter: remaining}
-	}
-	key := fmt.Sprintf("%s/%s", nodeClaim.UID, cond.LastTransitionTime.UTC().Format(time.RFC3339Nano))
-	if _, reported := c.uninitialized.Get(key); reported {
-		return reconcile.Result{}
-	}
-	c.uninitialized.SetDefault(key, nil)
-	c.recorder.Publish(rebootevents.RebootUninitialized(nodeClaim, observationWindow))
-	// No reason label: the disruption controller clears DisruptionReason as soon as the reboot ends.
-	RebootUninitializedTotal.Inc(map[string]string{})
-	log.FromContext(ctx).WithValues("window", observationWindow).Info("node rebooted but has not initialized")
-	return reconcile.Result{}
 }
 
 // reconcileRequested applies the scheduling fence, drains, then issues the provider reboot.

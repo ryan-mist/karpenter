@@ -38,9 +38,8 @@ const (
 	NodeRepairBlocked = "NodeRepairBlocked"
 
 	// nodeclaim/reboot
-	RebootObserved      = "RebootObserved"
-	RebootFailed        = "RebootFailed"
-	RebootUninitialized = "RebootUninitialized"
+	RebootObserved = "RebootObserved"
+	RebootFailed   = "RebootFailed"
 
 	// node/termination/terminator
 	Disrupted                      = "Disrupted"
