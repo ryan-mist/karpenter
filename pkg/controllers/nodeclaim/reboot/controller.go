@@ -336,7 +336,7 @@ func (c *Controller) transitionToSucceeded(ctx context.Context, nodeClaim *v1.No
 	if err := c.removeRebootTaint(ctx, node); err != nil {
 		return reconcile.Result{}, err
 	}
-	// Capture durations and the reason before the terminal transition resets transition time.
+	// Capture durations before the terminal transition resets transition time.
 	duration := c.clock.Since(rebootRequestedAt(nodeClaim))
 	reason := disruptionReason(nodeClaim)
 	recovery, hasRecovery := time.Duration(0), false
@@ -525,8 +525,7 @@ func recordTerminalMetrics(result, reason string, duration time.Duration) {
 	RebootDurationSeconds.Observe(duration.Seconds(), labels)
 }
 
-// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none. The
-// disruption controller clears the condition once the reboot ends, so read it before the terminal transition.
+// Returns the disruption reason that committed the reboot as a metric label value, or empty if there is none.
 func disruptionReason(nodeClaim *v1.NodeClaim) string {
 	cond := nodeClaim.StatusConditions().Get(v1.ConditionTypeDisruptionReason)
 	if !cond.IsTrue() {

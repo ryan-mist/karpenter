@@ -69,13 +69,12 @@ type CloudProvider struct {
 
 	CreatedNodeClaims map[string]*v1.NodeClaim
 	Drifted           cloudprovider.DriftReason
-	// DriftAction is returned with Drifted. The fake returns ReplaceNode explicitly when it is empty.
+	// DriftAction is returned with Drifted, defaulting to ReplaceNode.
 	DriftAction cloudprovider.DisruptionAction
 	// DriftStatuses and DriftStatusErrors override Drifted and DriftAction per NodeClaim name.
 	DriftStatuses     map[string]cloudprovider.DriftStatus
 	DriftStatusErrors map[string]error
-	// DriftOperationsInProgress holds the names of NodeClaims whose in-place drift operation hasn't been confirmed yet.
-	// GetDriftStatus returns a *DriftOperationInProgressError for them, ahead of DriftStatusErrors and DriftStatuses.
+	// DriftOperationsInProgress names NodeClaims that get a *DriftOperationInProgressError, ahead of the fields above.
 	DriftOperationsInProgress sets.Set[string]
 	GetDriftStatusCalls       []string
 	NodeClassGroupVersionKind []schema.GroupVersionKind

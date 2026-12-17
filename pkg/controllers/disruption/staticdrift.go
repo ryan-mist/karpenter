@@ -94,14 +94,14 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 		runningNodes, _, nodesPendingDisruptionCount := d.cluster.NodePoolState.GetNodeCount(npName)
 
 		// We dont want to disrupt nodes until scale down is complete. This holds reboots too, since scale-down may remove
-		// the node anyway, and it keeps the cloud provider from being asked about candidates nothing can disrupt.
+		// the node anyway.
 		if int64(runningNodes+nodesPendingDisruptionCount) > lo.FromPtr(np.Spec.Replicas) {
 			continue
 		}
 
-		// Full reservations are checked before asking the cloud provider, so a candidate holding a slot in a still-offered
-		// reservation is asked first: it frees a slot the refill can use, so it is the only one that can terminate first.
-		// Checked only with terminate-first enabled, since without it there's nothing to do but replace first.
+		// Full reservations are checked before asking the cloud provider so candidates holding a slot in a still-offered
+		// reservation, the only ones that free a slot the refill can use, are asked first. Checked only with
+		// terminate-first enabled, since without it there's nothing to do but replace first.
 		nct := scheduling.NewNodeClaimTemplate(np)
 		reservationsFull := false
 		holdsSlot := func(*Candidate) bool { return false }
@@ -121,14 +121,8 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 			}
 		}
 
-		// A reboot keeps the node, so the limits.nodes and terminate-first gates below, which guard a pre-spun
-		// replacement, don't apply to it. Reboots are committed here and consume the budget; the candidates the provider
-		// replaces go on to the replacement path with what is left. When the pool is at its node limit and can't
-		// terminate first, a ReplaceNode answer can only be reported blocked this pass, so it doesn't count toward the
-		// asks and can't keep a reboot behind it waiting. A failed reboot deletes the node, and static provisioning won't
-		// refill a NodePool that is NotReady or deleting, so reboots aren't committed there. Unless the provider set
-		// cloudprovider.RebootForDrift, every candidate is replaced, so the provider isn't asked and nothing is committed
-		// here.
+		// A reboot keeps the node, so the limits.nodes and terminate-first gates below don't apply to it. Reboots use the
+		// budget first and the candidates the provider replaces get what is left.
 		if cloudprovider.RebootForDrift {
 			replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
 			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked, !canRefill(np))
@@ -187,13 +181,12 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 	return cmds, nil
 }
 
-// commitReboots asks the cloud provider how to resolve each candidate's drift, in candidate order, and commits the
-// reboots it asks for. It stops once budget answers count, or after 2*budget calls. Every answer counts except a
-// ReplaceNode one when replaceBlocked, so replacements the pool can't act on don't use up the asks that reboots behind
-// them need, while the calls stay bounded. It returns the reboot commands and the ReplaceNode candidates, in candidate
-// order. Candidates the provider can't decide on yet are skipped this pass. When rebootBlocked, a RebootNode answer only
-// skips its candidate and doesn't count, like a blocked replacement. A failed commit only skips its candidate, so the
-// reboots already committed in this pass are still recorded.
+// commitReboots asks the cloud provider how to resolve each candidate's drift, in order, commits the reboots it asks
+// for and returns them with the candidates to replace. It stops once budget answers count or after 2*budget calls. A
+// ReplaceNode answer doesn't count when replaceBlocked, since the pool can only report it blocked, so it can't hold
+// back the reboots behind it. When rebootBlocked, a RebootNode answer is skipped without counting: a failed reboot
+// deletes the node, and static provisioning won't refill a NodePool that is NotReady or deleting. A failed commit only
+// skips its candidate, so the reboots already committed are still returned.
 func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked, rebootBlocked bool) ([]Command, []*Candidate) {
 	var cmds []Command
 	var replace []*Candidate
@@ -253,15 +246,13 @@ func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool
 	return cmds
 }
 
-// terminateFirstAllowed reports whether a static NodePool that can't stage a replacement may delete a candidate first.
-// Static provisioning refuses NotReady or deleting NodePools, so terminating first there would strand the workload with
-// no replacement.
+// terminateFirstAllowed reports whether a static NodePool that can't stage a replacement may delete a candidate first,
+// which would strand the workload unless static provisioning refills the pool.
 func terminateFirstAllowed(ctx context.Context, np *v1.NodePool) bool {
 	return options.FromContext(ctx).FeatureGates.TerminateFirstDrift && canRefill(np)
 }
 
-// canRefill reports whether static provisioning would refill a static NodePool after one of its nodes is deleted. It
-// refuses NotReady or deleting NodePools.
+// canRefill reports whether static provisioning would refill a static NodePool after one of its nodes is deleted.
 func canRefill(np *v1.NodePool) bool {
 	return np.StatusConditions().Root().IsTrue() && np.DeletionTimestamp.IsZero()
 }

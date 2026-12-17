@@ -140,7 +140,8 @@ var _ = AfterSuite(func() {
 var _ = BeforeEach(func() {
 	cloudProvider.Reset()
 	cloudProvider.InstanceTypes = fake.InstanceTypesAssorted()
-	// The drift methods ask the provider at commit time, so specs that mark NodeClaims drifted get a replacement.
+	// Specs that enable RebootForDrift ask the provider at commit time, so drifted NodeClaims without a DriftStatuses
+	// entry are replaced.
 	cloudProvider.Drifted = "drifted"
 	clusterCost.Reset()
 	ExpectSingletonReconciled(ctx, pricingController)

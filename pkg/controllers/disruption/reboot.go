@@ -32,9 +32,6 @@ import (
 )
 
 // commitReboot hands the candidate to the reboot controller and returns false if it is already rebooting or deleting.
-// The reason is written as the DisruptionReason condition, so reboot drain evictions and metrics are attributed to the
-// method that committed the reboot, and the message is written on the Rebooting condition. The drain bound is the
-// candidate's TerminationGracePeriod, falling back to the NodeClaim's; no bound means an unbounded drain.
 func commitReboot(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, clk clock.Clock, candidate *Candidate,
 	reason v1.DisruptionReason, message string) (bool, error) {
 	// Re-read in case cluster state lags the API server.
@@ -65,7 +62,7 @@ func commitReboot(ctx context.Context, kubeClient client.Client, cluster *state.
 		}
 	}
 	stored = nodeClaim.DeepCopy()
-	// Attribute reboot drain evictions to the committing method.
+	// Attribute reboot drain evictions and metrics to the committing method.
 	nodeClaim.StatusConditions(status.WithClock(clk)).SetTrueWithReason(v1.ConditionTypeDisruptionReason, string(reason), string(reason))
 	nodeClaim.StatusConditions(status.WithClock(clk)).SetTrueWithReason(v1.ConditionTypeRebooting, v1.RebootReasonRequested, message)
 	if err := kubeClient.Status().Patch(ctx, nodeClaim, client.MergeFromWithOptions(stored, client.MergeFromWithOptimisticLock{})); err != nil {

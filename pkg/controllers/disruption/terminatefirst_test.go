@@ -98,8 +98,6 @@ var _ = Describe("TerminateFirstDrift", func() {
 		}
 	}
 
-	// expectRebootedNotTerminatedFirst checks that cmds is a single reboot of nodeClaim that used the Drifted budget,
-	// with no terminate-first decision.
 	expectRebootedNotTerminatedFirst := func(cmds []disruption.Command, nodePool *v1.NodePool, nodeClaim *v1.NodeClaim, node *corev1.Node) {
 		GinkgoHelper()
 		Expect(cmds).To(HaveLen(1))
@@ -174,7 +172,7 @@ var _ = Describe("TerminateFirstDrift", func() {
 
 			Expect(err).ToNot(HaveOccurred())
 			expectRebootedNotTerminatedFirst(cmds, nodePool, nodeClaim, node)
-			// The reboot keeps the node, so it reserves no limits.nodes slot: with one more slot, one is still free.
+			// The reboot reserves no limits.nodes slot.
 			Expect(cluster.NodePoolState.ReserveNodeCount(nodePool.Name, 2, 1)).To(BeEquivalentTo(int64(1)))
 		})
 
