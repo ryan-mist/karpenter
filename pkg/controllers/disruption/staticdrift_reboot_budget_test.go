@@ -258,6 +258,48 @@ var _ = Describe("StaticDrift Reboot Budget", func() {
 		Expect(recorder.Calls(events.DisruptionBlocked)).To(BeNumerically(">", 0))
 	})
 
+	DescribeTable("should leave replacements that miss the headroom this pass used up for a later pass, rather than terminating them first",
+		func(terminateFirst bool) {
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{FeatureGates: test.FeatureGates{TerminateFirstDrift: new(terminateFirst)}}))
+			nodePool.Spec.Replicas = new(int64(5))
+			nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("7")}
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "5"}}
+			nodeClaims, nodes := driftedNodeClaimsAndNodes(5, nodePool)
+			for _, nc := range nodeClaims {
+				cloudProvider.DriftStatuses[nc.Name] = replaceDriftStatus
+			}
+			applyAndInitialize(nodePool, nodeClaims, nodes)
+
+			cmds, err := computeStaticDriftInOrder(newStaticDrift(env.Client), nodeClaims...)
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(commandsByDecision(cmds, disruption.ReplaceDecision)).To(HaveLen(2))
+			Expect(commandsByDecision(cmds, disruption.TerminateFirstDecision)).To(BeEmpty())
+			Expect(cmds).To(HaveLen(2))
+			Expect(recorder.Calls(events.DisruptionBlocked)).To(BeZero())
+		},
+		Entry("with terminate-first", true),
+		Entry("without terminate-first", false),
+	)
+	It("should commit a reboot behind a replacement that misses the headroom this pass used up", func() {
+		nodePool.Spec.Replicas = new(int64(3))
+		nodePool.Spec.Limits = v1.Limits{resources.Node: resource.MustParse("4")}
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "3"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
+		cloudProvider.DriftStatuses[nodeClaims[0].Name] = replaceDriftStatus
+		cloudProvider.DriftStatuses[nodeClaims[1].Name] = replaceDriftStatus
+		cloudProvider.DriftStatuses[nodeClaims[2].Name] = rebootDriftStatus
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+
+		cmds, err := computeStaticDriftInOrder(newStaticDrift(env.Client), nodeClaims...)
+
+		Expect(err).ToNot(HaveOccurred())
+		Expect(cmds).To(HaveLen(2))
+		Expect(commandsByDecision(cmds, disruption.ReplaceDecision)).To(HaveLen(1))
+		Expect(cmds[0].Candidates[0].NodeClaim.Name).To(Equal(nodeClaims[0].Name))
+		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[2].Name))
+	})
+
 	DescribeTable("should never issue more reboots and replacements than the budget",
 		func(actions ...cloudprovider.DisruptionAction) {
 			nodePool.Spec.Replicas = new(int64(len(actions)))

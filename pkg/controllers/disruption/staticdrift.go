@@ -123,13 +123,23 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 
 		// Each candidate is resolved and acted on in order, and only those that are, or may be, disrupting take the budget,
 		// so candidates that can only be reported blocked don't hold back the reboots behind them.
+		pool := staticDriftPool{
+			nodePool:         np,
+			nct:              nct,
+			nodeLimit:        nodeLimit,
+			reservationsFull: reservationsFull,
+			holdsSlot:        holdsSlot,
+			// Taken before the pass reserves any slot, so candidates that miss out on headroom this pass's replacements
+			// used up wait for a later pass instead of being terminated first.
+			atLimit: d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0,
+		}
 		asks, maxAsks := 0, staticDriftMaxAsks*budget
 		for _, c := range npCandidates {
 			if budget == 0 || asks == maxAsks {
 				break
 			}
 			asks++
-			cmd, takesBudget := d.disruptCandidate(ctx, np, nct, nodeLimit, reservationsFull, holdsSlot, c)
+			cmd, takesBudget := d.disruptCandidate(ctx, pool, c)
 			if cmd != nil {
 				cmds = append(cmds, *cmd)
 			}
@@ -141,6 +151,17 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 	return cmds, nil
 }
 
+// staticDriftPool is what a pass resolves a static NodePool's candidates against.
+type staticDriftPool struct {
+	nodePool         *v1.NodePool
+	nct              *scheduling.NodeClaimTemplate
+	nodeLimit        int64
+	reservationsFull bool
+	holdsSlot        func(*Candidate) bool
+	// atLimit reports whether the NodePool was at its node limit before the pass reserved any slot.
+	atLimit bool
+}
+
 // staticDriftMaxAsks bounds a NodePool's candidates resolved per pass to this many times its budget. Candidates whose
 // answers can't be acted on, such as replacements at the node limit, take no budget, so without the bound one pass
 // would make a synchronous cloud provider call and publish a Blocked event for every drifted candidate in the pool.
@@ -148,8 +169,8 @@ const staticDriftMaxAsks = 2
 
 // disruptCandidate resolves a candidate's drift and returns the command acting on it, if any, and whether the candidate
 // may be disrupting, which takes the NodePool's budget.
-func (d *StaticDrift) disruptCandidate(ctx context.Context, np *v1.NodePool, nct *scheduling.NodeClaimTemplate, nodeLimit int64,
-	reservationsFull bool, holdsSlot func(*Candidate) bool, c *Candidate) (cmd *Command, takesBudget bool) {
+func (d *StaticDrift) disruptCandidate(ctx context.Context, pool staticDriftPool, c *Candidate) (cmd *Command, takesBudget bool) {
+	np := pool.nodePool
 	driftStatus, ok, inProgress := resolveDriftStatus(ctx, d.cloudprovider, c)
 	if !ok {
 		// Of the skipped candidates, only one with an in-place operation in progress takes the budget: the provider can't
@@ -179,15 +200,15 @@ func (d *StaticDrift) disruptCandidate(ctx context.Context, np *v1.NodePool, nct
 	}
 	// Full reservations are handled before reserving limits.nodes so the delete-only path never takes a slot. Only a
 	// reservation holder can terminate first; any other candidate can't be replaced either way.
-	if reservationsFull {
-		return d.unreplaceable(ctx, np, c, holdsSlot(c), TerminateFirstNoReservedCapacity,
+	if pool.reservationsFull {
+		return d.unreplaceable(ctx, np, c, pool.holdsSlot(c), TerminateFirstNoReservedCapacity,
 			"static NodePool's capacity reservations are full and cannot stage a replacement")
 	}
 	// A replacement is staged first only if it fits under the NodePool's node limit. Starting the command releases the
 	// slot whether or not the replacement is created.
-	if d.cluster.NodePoolState.ReserveNodeCount(np.Name, nodeLimit, 1) == 1 {
+	if d.cluster.NodePoolState.ReserveNodeCount(np.Name, pool.nodeLimit, 1) == 1 {
 		result := scheduling.Results{
-			NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *nct}},
+			NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *pool.nct}},
 		}
 		return &Command{
 			Candidates:          []*Candidate{c},
@@ -195,6 +216,11 @@ func (d *StaticDrift) disruptCandidate(ctx context.Context, np *v1.NodePool, nct
 			Results:             result,
 			PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{c}),
 		}, true
+	}
+	// This pass's replacements used up the headroom the NodePool started with, so the candidate waits for a later pass
+	// rather than being deleted before its replacement exists.
+	if !pool.atLimit {
+		return nil, false
 	}
 	// Terminate-first: at its node limit a pre-spun replacement would be a node the operator capped out, so the candidate
 	// is deleted first and the static.provisioning controller refills the freed slot back to Spec.Replicas. The drain
