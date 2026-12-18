@@ -121,129 +121,101 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 			}
 		}
 
-		// A reboot keeps the node, so the limits.nodes and terminate-first gates below don't apply to it. Reboots use the
-		// budget first and the candidates the provider replaces get what is left.
-		if cloudprovider.RebootForDrift {
-			replaceBlocked := !reservationsFull && !terminateFirstAllowed(ctx, np) && d.cluster.NodePoolState.RemainingNodeCount(npName, nodeLimit) == 0
-			rebootCmds, replaceCandidates := d.commitReboots(ctx, npCandidates, budget, replaceBlocked, !canRefill(np))
-			cmds = append(cmds, rebootCmds...)
-			budget -= len(rebootCmds)
-			if len(replaceCandidates) == 0 || budget == 0 {
-				continue
+		// Each candidate is resolved and acted on in order, and only those that are, or may be, disrupting take the budget,
+		// so candidates that can only be reported blocked don't hold back the reboots behind them.
+		asks, maxAsks := 0, staticDriftMaxAsks*budget
+		for _, c := range npCandidates {
+			if budget == 0 || asks == maxAsks {
+				break
 			}
-			npCandidates = replaceCandidates
-		}
-
-		maxDrifts := lo.Min([]int64{
-			int64(budget),
-			int64(len(npCandidates)),
-		})
-
-		// Full reservations are handled before reserving limits.nodes so the delete-only path never takes a slot. Only the
-		// reservation holders, which come first, can terminate first; the rest can't be replaced either way.
-		if reservationsFull {
-			cmds = append(cmds, d.unreplaceableCommands(ctx, np, npCandidates[:maxDrifts], holdsSlot, TerminateFirstNoReservedCapacity,
-				"static NodePool's capacity reservations are full and cannot stage a replacement")...)
-			continue
-		}
-
-		// Acquire limits from cluster state without bursting over. maxAllowedDrifts is how many candidates we can drift
-		// while staging a replacement for each without exceeding the NodePool's node limit; 0 means the pool is at its
-		// limit and can't stage any replacement.
-		maxAllowedDrifts := d.cluster.NodePoolState.ReserveNodeCount(npName, nodeLimit, maxDrifts)
-
-		// Terminate-first (RFC #3203): when the NodePool is at its node limit it can't stage a replacement first — a
-		// pre-spun replacement would be an (N+1)th node the operator capped out. Issue budget-paced delete-only commands;
-		// once the freed slot is released the static.provisioning controller refills the pool back to Spec.Replicas. The
-		// drain still honors PDBs and is bounded by TGP. When the pool has room under its limit, fall through to the
-		// normal replace-first path below. No replacement is reserved for terminate-first, so the reservation above is a
-		// no-op in that case (it reserved nothing).
-		// We will not get a negative value here
-		if maxAllowedDrifts == 0 {
-			cmds = append(cmds, d.unreplaceableCommands(ctx, np, npCandidates[:maxDrifts], func(*Candidate) bool { return true }, TerminateFirstStaticAtLimit,
-				"static NodePool is at its node limit and cannot stage a replacement")...)
-			continue
-		}
-
-		// Select candidates up to maxAllowedDrifts
-		for _, c := range npCandidates[:maxAllowedDrifts] {
-			result := scheduling.Results{
-				NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *nct}},
+			asks++
+			cmd, disrupting := d.disruptCandidate(ctx, np, nct, nodeLimit, reservationsFull, holdsSlot, c)
+			if cmd != nil {
+				cmds = append(cmds, *cmd)
 			}
-			cmds = append(cmds, Command{
-				Candidates:          []*Candidate{c},
-				Replacements:        replacementsFromNodeClaims(result.NewNodeClaims...),
-				Results:             result,
-				PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{c}),
-			})
+			if disrupting {
+				budget--
+			}
 		}
 	}
 	return cmds, nil
 }
 
-// commitReboots asks the cloud provider how to resolve each candidate's drift, in order, commits the reboots it asks
-// for and returns them with the candidates to replace. It stops once budget answers count or after 2*budget calls. A
-// ReplaceNode answer doesn't count when replaceBlocked, since the pool can only report it blocked, so it can't hold
-// back the reboots behind it. When rebootBlocked, a RebootNode answer is skipped without counting: a failed reboot
-// deletes the node, and static provisioning won't refill a NodePool that is NotReady or deleting. A failed commit only
-// skips its candidate, so the reboots already committed are still returned.
-func (d *StaticDrift) commitReboots(ctx context.Context, candidates []*Candidate, budget int, replaceBlocked, rebootBlocked bool) ([]Command, []*Candidate) {
-	var cmds []Command
-	var replace []*Candidate
-	counted, calls := 0, 0
-	for _, c := range candidates {
-		if counted == budget || calls == 2*budget {
-			break
+// staticDriftMaxAsks bounds a NodePool's candidates resolved per pass to this many times its budget. Candidates whose
+// answers can't be acted on, such as replacements at the node limit, take no budget, so without the bound one pass
+// would make a synchronous cloud provider call and publish a Blocked event for every drifted candidate in the pool.
+const staticDriftMaxAsks = 2
+
+// disruptCandidate resolves a candidate's drift and returns the command acting on it, if any, and whether the candidate
+// may be disrupting, which takes the NodePool's budget.
+func (d *StaticDrift) disruptCandidate(ctx context.Context, np *v1.NodePool, nct *scheduling.NodeClaimTemplate, nodeLimit int64,
+	reservationsFull bool, holdsSlot func(*Candidate) bool, c *Candidate) (*Command, bool) {
+	driftStatus, ok, inProgress := resolveDriftStatus(ctx, d.cloudprovider, c)
+	if !ok {
+		// Of the skipped candidates, only one with an in-place operation in progress takes the budget: the provider can't
+		// yet confirm the outcome, which can outlast the node's re-initialization, so the node may still be disrupted
+		// though the budget no longer counts it.
+		return nil, inProgress
+	}
+	// A reboot keeps the node, so the limits.nodes and terminate-first gates below don't apply to it.
+	if driftStatus.Action == cloudprovider.RebootNode {
+		// A failed reboot deletes the node, and static provisioning won't refill it.
+		if !canRefill(np) {
+			d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, "static NodePool can't refill a failed reboot while it is NotReady or deleting")...)
+			return nil, false
 		}
-		calls++
-		driftStatus, ok := resolveDriftStatus(ctx, d.cloudprovider, c)
-		if !ok {
-			counted++
-			continue
-		}
-		if driftStatus.Action != cloudprovider.RebootNode {
-			replace = append(replace, c)
-			if !replaceBlocked {
-				counted++
-			}
-			continue
-		}
-		if rebootBlocked {
-			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).V(1).Info("skipping static drift candidate, NodePool can't refill a failed reboot while it is NotReady or deleting")
-			continue
-		}
-		counted++
 		committed, err := commitReboot(ctx, d.kubeClient, d.cluster, d.clock, c, d.Reason(),
 			fmt.Sprintf("rebooting to resolve drift (%s)", driftStatus.Reason))
+		// The patch may have landed, and a reboot not committed means the fresh read found the NodeClaim already
+		// rebooting or deleting, so either way it may be disrupting though the budget didn't count it.
 		if err != nil {
 			log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(c.NodeClaim)).Error(err, "skipping static drift candidate, failed committing reboot")
-			continue
+			return nil, true
 		}
-		if committed {
-			cmds = append(cmds, rebootCommand(c))
+		if !committed {
+			return nil, true
 		}
+		return lo.ToPtr(rebootCommand(c)), true
 	}
-	return cmds, replace
+	// Full reservations are handled before reserving limits.nodes so the delete-only path never takes a slot. Only a
+	// reservation holder can terminate first; any other candidate can't be replaced either way.
+	if reservationsFull {
+		return d.unreplaceable(ctx, np, c, holdsSlot(c), TerminateFirstNoReservedCapacity,
+			"static NodePool's capacity reservations are full and cannot stage a replacement")
+	}
+	// A replacement is staged first only if it fits under the NodePool's node limit. Starting the command releases the
+	// slot whether or not the replacement is created.
+	if d.cluster.NodePoolState.ReserveNodeCount(np.Name, nodeLimit, 1) == 1 {
+		result := scheduling.Results{
+			NewNodeClaims: []*scheduling.NodeClaim{{NodeClaimTemplate: *nct}},
+		}
+		return &Command{
+			Candidates:          []*Candidate{c},
+			Replacements:        replacementsFromNodeClaims(result.NewNodeClaims...),
+			Results:             result,
+			PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{c}),
+		}, true
+	}
+	// Terminate-first: at its node limit a pre-spun replacement would be a node the operator capped out, so the candidate
+	// is deleted first and the static.provisioning controller refills the freed slot back to Spec.Replicas. The drain
+	// still honors PDBs and is bounded by TGP.
+	return d.unreplaceable(ctx, np, c, true, TerminateFirstStaticAtLimit,
+		"static NodePool is at its node limit and cannot stage a replacement")
 }
 
-// unreplaceableCommands handles a NodePool's candidates when it can't stage a replacement: with TerminateFirstDrift, each
-// candidate that canTerminateFirst gets a delete-only command; every other candidate is reported blocked.
-func (d *StaticDrift) unreplaceableCommands(ctx context.Context, np *v1.NodePool, candidates []*Candidate, canTerminateFirst func(*Candidate) bool,
-	reason TerminateFirstReason, blockedReason string) []Command {
-	terminateFirst := terminateFirstAllowed(ctx, np)
-	var cmds []Command
-	for _, c := range candidates {
-		if terminateFirst && canTerminateFirst(c) {
-			cmds = append(cmds, Command{
-				Candidates:           []*Candidate{c},
-				PoolDisruptionCosts:  computePoolDisruptionCosts([]*Candidate{c}),
-				TerminateFirstReason: reason,
-			})
-			continue
-		}
-		d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, blockedReason)...)
+// unreplaceable handles a candidate its NodePool can't stage a replacement for: with TerminateFirstDrift, a candidate
+// that canTerminateFirst gets a delete-only command; any other candidate is reported blocked.
+func (d *StaticDrift) unreplaceable(ctx context.Context, np *v1.NodePool, c *Candidate, canTerminateFirst bool,
+	reason TerminateFirstReason, blockedReason string) (*Command, bool) {
+	if canTerminateFirst && terminateFirstAllowed(ctx, np) {
+		return &Command{
+			Candidates:           []*Candidate{c},
+			PoolDisruptionCosts:  computePoolDisruptionCosts([]*Candidate{c}),
+			TerminateFirstReason: reason,
+		}, true
 	}
-	return cmds
+	d.recorder.Publish(disruptionevents.Blocked(c.Node, c.NodeClaim, blockedReason)...)
+	return nil, false
 }
 
 // terminateFirstAllowed reports whether a static NodePool that can't stage a replacement may delete a candidate first,

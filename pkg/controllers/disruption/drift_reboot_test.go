@@ -589,6 +589,23 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 		Expect(rebootingNodeClaims()).To(ConsistOf(nodeClaims[5].Name))
 		Expect(queue.GetCommands()).To(BeEmpty())
 	})
+	It("should count a candidate with an in-place operation in progress against the budget", func() {
+		nodePool.Spec.Replicas = new(int64(2))
+		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "1"}}
+		nodeClaims, nodes := driftedNodeClaimsAndNodes(2, nodePool)
+		cloudProvider.DriftOperationsInProgress.Insert(nodeClaims[0].Name)
+		cloudProvider.DriftStatuses[nodeClaims[1].Name] = rebootDriftStatus
+		applyAndInitialize(nodePool, nodeClaims, nodes)
+		cloudProvider.GetDriftStatusCalls = nil
+
+		cmds := computeCommandsInOrder(disruption.NewStaticDrift(env.Client, cluster, prov, cloudProvider, recorder, env.Clock, nil),
+			func(c *disruption.Candidate) bool { return c.NodeClaim.Name == nodeClaims[0].Name })
+
+		// The node may still be disrupted, so the candidate behind it isn't asked.
+		Expect(cloudProvider.GetDriftStatusCalls).To(ConsistOf(nodeClaims[0].Name))
+		Expect(cmds).To(BeEmpty())
+		Expect(rebootingNodeClaims()).To(BeEmpty())
+	})
 	It("should skip a candidate whose reboot commit fails and still reboot the others", func() {
 		nodeClaims, nodes := driftedNodeClaimsAndNodes(3, nodePool)
 		for _, nc := range nodeClaims {
@@ -636,6 +653,7 @@ var _ = Describe("StaticDrift In-Place Reboot", func() {
 			Expect(cmds).To(BeEmpty())
 			Expect(rebootingNodeClaims()).To(BeEmpty())
 			Expect(ExpectExists(ctx, env.Client, nodeClaims[0]).StatusConditions().Get(v1.ConditionTypeDrifted).IsTrue()).To(BeTrue())
+			Expect(recorder.DetectedEvent("static NodePool can't refill a failed reboot while it is NotReady or deleting")).To(BeTrue())
 		},
 		Entry("Ready", false, false, true),
 		Entry("NotReady", true, false, false),

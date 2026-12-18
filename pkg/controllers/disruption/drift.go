@@ -100,7 +100,7 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 		if isDriftBackedOff(ctx, d.backoff, d.recorder, candidate.NodePool) {
 			continue
 		}
-		driftStatus, ok := resolveDriftStatus(ctx, d.cloudProvider, candidate)
+		driftStatus, ok, _ := resolveDriftStatus(ctx, d.cloudProvider, candidate)
 		if !ok {
 			continue
 		}
@@ -165,29 +165,30 @@ var coreDriftReasons = sets.New(
 
 // resolveDriftStatus returns how to resolve the candidate's drift, and false to skip the candidate this pass. The
 // Drifted condition can lag, so the provider is asked again at commit time, and an error, an in-progress operation, a
-// NoOp or an invalid status skips the candidate. Core-detected drift, and all drift unless cloudprovider.RebootForDrift
-// is set, is replaced without asking the provider.
-func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (cloudprovider.DriftStatus, bool) {
+// NoOp or an invalid status skips the candidate. inProgress reports a skip for an in-place operation in progress.
+// Core-detected drift, and all drift unless cloudprovider.RebootForDrift is set, is replaced without asking the
+// provider.
+func resolveDriftStatus(ctx context.Context, cloudProvider cloudprovider.CloudProvider, candidate *Candidate) (driftStatus cloudprovider.DriftStatus, ok, inProgress bool) {
 	reason := candidate.NodeClaim.StatusConditions().Get(v1.ConditionTypeDrifted).Reason
 	if !cloudprovider.RebootForDrift || coreDriftReasons.Has(reason) {
-		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: cloudprovider.DriftReason(reason)}, true
+		return cloudprovider.DriftStatus{Action: cloudprovider.ReplaceNode, Reason: cloudprovider.DriftReason(reason)}, true, false
 	}
 	driftStatus, err := cloudProvider.GetDriftStatus(ctx, candidate.NodeClaim)
 	if cloudprovider.IsDriftOperationInProgressError(err) {
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, in-place operation in progress, %s", err))
-		return cloudprovider.DriftStatus{}, false
+		return cloudprovider.DriftStatus{}, false, true
 	}
 	if err != nil {
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, failed getting drift status, %s", err))
-		return cloudprovider.DriftStatus{}, false
+		return cloudprovider.DriftStatus{}, false, false
 	}
 	driftStatus, err = driftStatus.Normalize()
 	// The drift subcontroller logs an invalid status at error level, so it isn't repeated here on every pass.
 	if err != nil {
 		log.FromContext(ctx).WithValues("NodeClaim", klog.KObj(candidate.NodeClaim)).V(1).Info(fmt.Sprintf("skipping drift candidate, invalid drift status, %s", err))
-		return cloudprovider.DriftStatus{}, false
+		return cloudprovider.DriftStatus{}, false, false
 	}
-	return driftStatus, driftStatus.Drifted()
+	return driftStatus, driftStatus.Drifted(), false
 }
 
 // rebootCommand returns the command recording a committed reboot.
