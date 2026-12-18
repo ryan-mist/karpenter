@@ -129,11 +129,11 @@ func (d *StaticDrift) ComputeCommands(ctx context.Context, disruptionBudgetMappi
 				break
 			}
 			asks++
-			cmd, disrupting := d.disruptCandidate(ctx, np, nct, nodeLimit, reservationsFull, holdsSlot, c)
+			cmd, takesBudget := d.disruptCandidate(ctx, np, nct, nodeLimit, reservationsFull, holdsSlot, c)
 			if cmd != nil {
 				cmds = append(cmds, *cmd)
 			}
-			if disrupting {
+			if takesBudget {
 				budget--
 			}
 		}
@@ -149,7 +149,7 @@ const staticDriftMaxAsks = 2
 // disruptCandidate resolves a candidate's drift and returns the command acting on it, if any, and whether the candidate
 // may be disrupting, which takes the NodePool's budget.
 func (d *StaticDrift) disruptCandidate(ctx context.Context, np *v1.NodePool, nct *scheduling.NodeClaimTemplate, nodeLimit int64,
-	reservationsFull bool, holdsSlot func(*Candidate) bool, c *Candidate) (*Command, bool) {
+	reservationsFull bool, holdsSlot func(*Candidate) bool, c *Candidate) (cmd *Command, takesBudget bool) {
 	driftStatus, ok, inProgress := resolveDriftStatus(ctx, d.cloudprovider, c)
 	if !ok {
 		// Of the skipped candidates, only one with an in-place operation in progress takes the budget: the provider can't
